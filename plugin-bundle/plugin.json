@@ -1,0 +1,12 @@
+{
+  "name": "anima-forge",
+  "displayName": "Anima Forge",
+  "version": "0.1.0",
+  "description": "纯云端算力、零本地大模型权重的 Anima 2B 生图、LoRA 炼丹与双模式一键改图合一工作台（支持自动复用 Google Drive 已有权重与内置 Nano Banana 联动）。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Anima Forge 工作台并查看云端硬盘里可复用的 Anima 底模和 LoRA",
+    "连接 Colab GPU 并用蓝海晴 LoRA 生成一张水手服窗边阳光插画",
+    "检查我的角色数据集图片分辨率并按 Anima 特征解耦规范批量打标"
+  ]
+}

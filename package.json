@@ -1,0 +1,21 @@
+{
+  "name": "anima-forge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "纯云端算力、零本地模型权重的 Antigravity 生图 + Anima LoRA 炼丹 + 一键改图合一工作台",
+  "workspaces": [
+    "packages/server",
+    "packages/ui"
+  ],
+  "scripts": {
+    "build:ui": "npm run build -w @anima-forge/ui",
+    "build:server": "npm run build -w @anima-forge/server",
+    "build": "npm run build:ui && npm run build:server",
+    "typecheck": "npm run typecheck -w @anima-forge/server && npm run typecheck -w @anima-forge/ui",
+    "test": "node scripts/verify-mcp.mjs",
+    "install:plugin": "node scripts/install-plugin.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

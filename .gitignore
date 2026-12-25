@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+.env
+.env.*
+plugin-bundle/bin/
+plugin-bundle/ui/
+.anima-forge-local/
+__pycache__/
+*.py[cod]
