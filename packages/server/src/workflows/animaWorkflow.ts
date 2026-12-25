@@ -22,6 +22,16 @@ export interface AnimaInpaintParams extends AnimaTxt2ImgParams {
   denoise: number;
 }
 
+export interface AnimaDetailerParams extends Omit<AnimaTxt2ImgParams, "width" | "height"> {
+  cropImageName: string;
+  upscaledNoiseMaskName: string;
+  cropWidth: number;
+  cropHeight: number;
+  upscaledWidth: number;
+  upscaledHeight: number;
+  denoise: number;
+}
+
 export const ANIMA_DEFAULT_POSITIVE_PREFIX = "masterpiece, best quality, score_7, safe, ";
 export const ANIMA_DEFAULT_NEGATIVE =
   "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration, outline, white outline, sticker";
@@ -197,4 +207,84 @@ export function buildAnimaInpaintWorkflow(params: AnimaInpaintParams): Record<st
   }
 
   return baseGraph;
+}
+
+/**
+ * 构建 Anima 局部裁剪超分重绘 (Detailer: 修眼 / 修手 / 局部精修) ComfyUI API Prompt JSON
+ * - 全部采用 ComfyUI 核心内置节点（LoadImage -> ImageScale(lanczos) -> VAEEncode -> SetLatentNoiseMask -> KSampler -> VAEDecode -> ImageScale -> PreviewImage），零第三方 custom_nodes 依赖
+ * - 节点编号与 mapComfyNodeToWeightedProgress 保持 100% 兼容（44/45/15/100+/11/12/50..55/19/8/1），直接驱动前端单趟实时采样进度条
+ */
+export function buildAnimaDetailerWorkflow(params: AnimaDetailerParams): Record<string, unknown> {
+  const baseGraph = buildAnimaTxt2ImgWorkflow({
+    ...params,
+    width: params.upscaledWidth,
+    height: params.upscaledHeight,
+    // 局部裁片仅作为回贴中间产物使用 PreviewImage，不污染远端正式 output 目录
+    ephemeral: true
+  });
+  delete baseGraph["28"];
+
+  baseGraph["50"] = {
+    inputs: { image: params.cropImageName },
+    class_type: "LoadImage"
+  };
+  baseGraph["54"] = {
+    inputs: {
+      image: ["50", 0],
+      upscale_method: "lanczos",
+      width: params.upscaledWidth,
+      height: params.upscaledHeight,
+      crop: "disabled"
+    },
+    class_type: "ImageScale"
+  };
+  baseGraph["52"] = {
+    inputs: { pixels: ["54", 0], vae: ["15", 0] },
+    class_type: "VAEEncode"
+  };
+  baseGraph["51"] = {
+    inputs: { image: params.upscaledNoiseMaskName, channel: "red" },
+    class_type: "LoadImageMask"
+  };
+  baseGraph["53"] = {
+    inputs: { samples: ["52", 0], mask: ["51", 0] },
+    class_type: "SetLatentNoiseMask"
+  };
+
+  const samplerNode = baseGraph["19"] as { inputs: Record<string, unknown> };
+  samplerNode.inputs.latent_image = ["53", 0];
+  samplerNode.inputs.denoise = Math.max(0.1, Math.min(1.0, params.denoise));
+
+  baseGraph["55"] = {
+    inputs: {
+      image: ["8", 0],
+      upscale_method: "lanczos",
+      width: params.cropWidth,
+      height: params.cropHeight,
+      crop: "disabled"
+    },
+    class_type: "ImageScale"
+  };
+  baseGraph["1"] = {
+    inputs: { images: ["55", 0] },
+    class_type: "PreviewImage"
+  };
+
+  return baseGraph;
+}
+
+/**
+ * 构建极简格式标准化工作流：当原图为导入的 JPG/WebP 或隔行 PNG 时，借用远端 ComfyUI 无损解码为标准 8-bit PNG
+ */
+export function buildComfyNormalizePngWorkflow(sourceImageName: string): Record<string, unknown> {
+  return {
+    "50": {
+      inputs: { image: sourceImageName },
+      class_type: "LoadImage"
+    },
+    "1": {
+      inputs: { images: ["50", 0] },
+      class_type: "PreviewImage"
+    }
+  };
 }

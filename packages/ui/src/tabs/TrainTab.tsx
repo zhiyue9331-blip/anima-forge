@@ -1,10 +1,13 @@
-import React, { useState } from "react";
-import type { ColabStatus } from "../types";
+import React, { useEffect, useRef, useState } from "react";
+import { IconCloud, IconSparkle, IconTrain } from "../components/Icons";
+import type { ColabStatus, WorkbenchDraft, WorkbenchTrainDraft } from "../types";
 
 interface Props {
   colab: ColabStatus;
   datasetProjects: string[];
   defaultAutoUnassign: boolean;
+  draftState?: WorkbenchDraft | null;
+  sessionCacheRef?: React.MutableRefObject<WorkbenchTrainDraft | null>;
   busy: boolean;
   canSendMessage: boolean;
   onDatasetAction: (payload: Record<string, unknown>) => Promise<Record<string, any> | null>;
@@ -19,6 +22,8 @@ export const TrainTab: React.FC<Props> = ({
   colab,
   datasetProjects,
   defaultAutoUnassign,
+  draftState,
+  sessionCacheRef,
   busy,
   canSendMessage,
   onDatasetAction,
@@ -28,21 +33,90 @@ export const TrainTab: React.FC<Props> = ({
   onFetchTrainSample,
   onAskAgentAction
 }) => {
-  const [projectName, setProjectName] = useState(datasetProjects[0] || "lanhaiqing_anima_v2");
-  const [triggerWord, setTriggerWord] = useState("lanhaiqing");
-  const [customDir, setCustomDir] = useState("");
+  const seedTrain = sessionCacheRef?.current || draftState?.train;
+  const [projectName, setProjectName] = useState(
+    () => seedTrain?.projectName || datasetProjects[0] || "lanhaiqing_anima_v2"
+  );
+  const [triggerWord, setTriggerWord] = useState(() => seedTrain?.triggerWord || "lanhaiqing");
+  const [customDir, setCustomDir] = useState(() => seedTrain?.customDir || "");
   const [dsSummary, setDsSummary] = useState<Record<string, any> | null>(null);
 
-  const [numRepeats, setNumRepeats] = useState(5);
-  const [maxEpochs, setMaxEpochs] = useState(10);
-  const [saveEvery, setSaveEvery] = useState(2);
-  const [networkDim, setNetworkDim] = useState(32);
-  const [networkAlpha, setNetworkAlpha] = useState(16);
-  const [optimizer, setOptimizer] = useState("AdamW8bit");
-  const [learningRate, setLearningRate] = useState("8e-5");
-  const [autoUnassign, setAutoUnassign] = useState(defaultAutoUnassign);
+  const [numRepeats, setNumRepeats] = useState(() => seedTrain?.numRepeats ?? 5);
+  const [maxEpochs, setMaxEpochs] = useState(() => seedTrain?.maxTrainEpochs ?? 10);
+  const [saveEvery, setSaveEvery] = useState(() => seedTrain?.saveEveryNEpochs ?? 2);
+  const [networkDim, setNetworkDim] = useState(() => seedTrain?.networkDim ?? 32);
+  const [networkAlpha, setNetworkAlpha] = useState(() => seedTrain?.networkAlpha ?? 16);
+  const [optimizer, setOptimizer] = useState<string>(() => seedTrain?.optimizer || "AdamW8bit");
+  const [learningRate, setLearningRate] = useState(() => seedTrain?.learningRate || "8e-5");
+  const [autoUnassign, setAutoUnassign] = useState(
+    () => seedTrain?.autoUnassignAfterTrain ?? defaultAutoUnassign
+  );
 
   const [samplePreviewUrl, setSamplePreviewUrl] = useState<string | null>(null);
+  const appliedRevisionRef = useRef<number>(draftState?.revision || 0);
+
+  useEffect(() => {
+    if (!sessionCacheRef) return;
+    sessionCacheRef.current = {
+      projectName,
+      triggerWord,
+      customDir,
+      numRepeats,
+      maxTrainEpochs: maxEpochs,
+      saveEveryNEpochs: saveEvery,
+      networkDim,
+      networkAlpha,
+      optimizer: optimizer as WorkbenchTrainDraft["optimizer"],
+      learningRate,
+      autoUnassignAfterTrain: autoUnassign
+    };
+  }, [
+    sessionCacheRef,
+    projectName,
+    triggerWord,
+    customDir,
+    numRepeats,
+    maxEpochs,
+    saveEvery,
+    networkDim,
+    networkAlpha,
+    optimizer,
+    learningRate,
+    autoUnassign
+  ]);
+
+  useEffect(() => {
+    if (!draftState || draftState.revision <= appliedRevisionRef.current) return;
+    appliedRevisionRef.current = draftState.revision;
+
+    if (!draftState.merge) {
+      setProjectName(datasetProjects[0] || "lanhaiqing_anima_v2");
+      setTriggerWord("lanhaiqing");
+      setCustomDir("");
+      setNumRepeats(5);
+      setMaxEpochs(10);
+      setSaveEvery(2);
+      setNetworkDim(32);
+      setNetworkAlpha(16);
+      setOptimizer("AdamW8bit");
+      setLearningRate("8e-5");
+      setAutoUnassign(defaultAutoUnassign);
+    }
+
+    const t = draftState.train;
+    if (!t) return;
+    if (t.projectName !== undefined) setProjectName(t.projectName);
+    if (t.triggerWord !== undefined) setTriggerWord(t.triggerWord);
+    if (t.customDir !== undefined) setCustomDir(t.customDir);
+    if (t.numRepeats !== undefined) setNumRepeats(t.numRepeats);
+    if (t.maxTrainEpochs !== undefined) setMaxEpochs(t.maxTrainEpochs);
+    if (t.saveEveryNEpochs !== undefined) setSaveEvery(t.saveEveryNEpochs);
+    if (t.networkDim !== undefined) setNetworkDim(t.networkDim);
+    if (t.networkAlpha !== undefined) setNetworkAlpha(t.networkAlpha);
+    if (t.optimizer !== undefined) setOptimizer(t.optimizer);
+    if (t.learningRate !== undefined) setLearningRate(t.learningRate);
+    if (t.autoUnassignAfterTrain !== undefined) setAutoUnassign(t.autoUnassignAfterTrain);
+  }, [draftState?.revision]);
 
   const handleInspect = async () => {
     const res = await onDatasetAction({
@@ -69,31 +143,49 @@ export const TrainTab: React.FC<Props> = ({
   const renderLossChart = () => {
     if (lossPoints.length < 2) {
       return (
-        <div style={{ fontSize: 12, color: "var(--af-text-muted)", padding: "18px 0", textAlign: "center" }}>
-          训练启动后将在此实时绘制 Loss 收敛曲线（Anima 建议控制在 1000~2000 步内防止线条僵硬）
+        <div
+          style={{
+            fontSize: 12,
+            color: "var(--af-text-subtle)",
+            padding: "26px 12px",
+            textAlign: "center",
+            border: "1px solid var(--af-border)",
+            borderRadius: "var(--af-radius)"
+          }}
+        >
+          训练启动后将在此实时绘制 Loss 收敛曲线（建议总步数控制在 1000 ~ 2000 步以内）
         </div>
       );
     }
     const w = 420;
-    const h = 120;
+    const h = 128;
     const losses = lossPoints.map((p) => p.loss);
     const minL = Math.min(...losses);
     const maxL = Math.max(...losses, minL + 0.01);
     const pts = lossPoints
       .map((p, i) => {
         const x = (i / (lossPoints.length - 1)) * (w - 20) + 10;
-        const y = h - 14 - ((p.loss - minL) / (maxL - minL)) * (h - 28);
+        const y = h - 16 - ((p.loss - minL) / (maxL - minL)) * (h - 32);
         return `${x.toFixed(1)},${y.toFixed(1)}`;
       })
       .join(" ");
 
     return (
-      <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: 130, background: "var(--af-bg-elevated)", borderRadius: 8 }}>
-        <polyline fill="none" stroke="#818cf8" strokeWidth="2.2" points={pts} />
-        <text x={10} y={14} fill="#94a3b8" fontSize="10">
+      <svg
+        viewBox={`0 0 ${w} ${h}`}
+        style={{
+          width: "100%",
+          height: 136,
+          background: "#0f1116",
+          borderRadius: "var(--af-radius)",
+          border: "1px solid var(--af-border)"
+        }}
+      >
+        <polyline fill="none" stroke="var(--af-accent)" strokeWidth="2" points={pts} />
+        <text x={10} y={15} fill="var(--af-text-muted)" fontSize="10">
           Max: {maxL.toFixed(4)}
         </text>
-        <text x={10} y={h - 4} fill="#94a3b8" fontSize="10">
+        <text x={10} y={h - 5} fill="var(--af-text-muted)" fontSize="10">
           Latest Loss: {losses[losses.length - 1].toFixed(4)} (Step {tj?.step}/{tj?.totalSteps})
         </text>
       </svg>
@@ -101,26 +193,29 @@ export const TrainTab: React.FC<Props> = ({
   };
 
   return (
-    <div className="af-grid-2">
-      <div className="af-card">
-        <div className="af-card-title">
-          <span>📦 1. 本地零 GPU 数据集备料与云盘同步</span>
-          <span style={{ fontSize: 11, color: "var(--af-text-muted)" }}>特征解耦 · Keep Tokens = 1</span>
+    <div className="af-pane-split">
+      <div className="af-pane-col">
+        <div className="af-pane-title">
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+            <IconTrain size={15} />
+            <span>Anima 2B LoRA 训练配置</span>
+          </span>
+          <span style={{ fontSize: 11, color: "var(--af-text-subtle)" }}>特征解耦 · Keep Tokens = 1</span>
         </div>
 
         <div className="af-row">
           <div className="af-field" style={{ flex: 1 }}>
-            <span className="af-label">项目 / 输出 LoRA 名称</span>
+            <span className="af-label">输出 LoRA 名称</span>
             <input className="af-input" value={projectName} onChange={(e) => setProjectName(e.target.value)} />
           </div>
           <div className="af-field" style={{ width: 150 }}>
-            <span className="af-label">首位固定触发词</span>
+            <span className="af-label">首位触发词</span>
             <input className="af-input" value={triggerWord} onChange={(e) => setTriggerWord(e.target.value)} />
           </div>
         </div>
 
         <div className="af-field">
-          <span className="af-label">本地素材文件夹路径（留空则使用默认插件数据集目录）</span>
+          <span className="af-label">本地素材目录（留空则使用插件默认数据集路径）</span>
           <input
             className="af-input"
             value={customDir}
@@ -130,22 +225,25 @@ export const TrainTab: React.FC<Props> = ({
         </div>
 
         <div className="af-row">
-          <button className="af-btn" disabled={busy} onClick={handleInspect}>
-            🔍 检查分辨率与标签
+          <button type="button" className="af-btn sm" disabled={busy} onClick={handleInspect}>
+            检查分辨率与标签
           </button>
-          <button className="af-btn" disabled={busy} onClick={handleSyncDrive}>
-            ☁️ 一键同步数据集至 Google Drive
+          <button type="button" className="af-btn sm" disabled={busy} onClick={handleSyncDrive}>
+            <IconCloud size={13} />
+            <span>同步数据集至云盘</span>
           </button>
           {canSendMessage && (
             <button
-              className="af-btn"
+              type="button"
+              className="af-btn sm"
               onClick={() =>
                 onAskAgentAction(
                   `请使用 anima_dataset_manage 工具检查项目 "${projectName}"${customDir ? ` (目录: ${customDir})` : ""} 的图片，按 Anima Qwen3 特征解耦规范（触发词 "${triggerWord}" 放首位，固有五官内化、可变服装显式标注）自动批量打标并同步到云端硬盘。`
                 )
               }
             >
-              🤖 让 Agent 自动看图批量打标
+              <IconSparkle size={12} />
+              <span>Agent 批量打标</span>
             </button>
           )}
         </div>
@@ -158,30 +256,25 @@ export const TrainTab: React.FC<Props> = ({
               {dsSummary.totalImages > 0 && (
                 <span>
                   {" "}
-                  · 预计总步数: <strong>{dsSummary.totalImages * numRepeats * maxEpochs}</strong> 步
+                  · 预计总步数 <strong>{dsSummary.totalImages * numRepeats * maxEpochs}</strong> 步
                 </span>
               )}
             </div>
-            <div style={{ fontSize: 11, color: "var(--af-text-muted)", marginTop: 3 }}>
-              本地路径: {dsSummary.localDir}
+            <div style={{ fontSize: 11, color: "var(--af-text-subtle)", marginTop: 3 }}>
+              路径: {dsSummary.localDir}
             </div>
             {dsSummary.lowResWarnings?.length > 0 && (
               <div style={{ color: "var(--af-warning)", marginTop: 4 }}>
-                ⚠️ 低分辨率提醒: {dsSummary.lowResWarnings.join("; ")}
+                低分辨率提示: {dsSummary.lowResWarnings.join("; ")}
               </div>
             )}
           </div>
         )}
 
-        <hr style={{ border: 0, borderTop: "1px solid var(--af-border)", width: "100%", margin: "4px 0" }} />
-
-        <div className="af-card-title">
-          <span>🔥 2. Anima 2B 专属炼丹甜点参数</span>
-          <span style={{ fontSize: 11, color: "var(--af-text-muted)" }}>只训 DiT · 冻结 Qwen3 · 2D VAE 加速</span>
-        </div>
+        <div style={{ borderTop: "1px solid var(--af-border)", paddingTop: 12 }} />
 
         <div className="af-row">
-          <div className="af-field" style={{ width: 92 }}>
+          <div className="af-field" style={{ flex: 1 }}>
             <span className="af-label">Repeat</span>
             <input
               type="number"
@@ -192,7 +285,7 @@ export const TrainTab: React.FC<Props> = ({
               onChange={(e) => setNumRepeats(Number(e.target.value))}
             />
           </div>
-          <div className="af-field" style={{ width: 92 }}>
+          <div className="af-field" style={{ flex: 1 }}>
             <span className="af-label">Epochs</span>
             <input
               type="number"
@@ -203,8 +296,8 @@ export const TrainTab: React.FC<Props> = ({
               onChange={(e) => setMaxEpochs(Number(e.target.value))}
             />
           </div>
-          <div className="af-field" style={{ width: 105 }}>
-            <span className="af-label">每几轮存盘</span>
+          <div className="af-field" style={{ flex: 1 }}>
+            <span className="af-label">保存间隔</span>
             <input
               type="number"
               className="af-input"
@@ -214,15 +307,15 @@ export const TrainTab: React.FC<Props> = ({
               onChange={(e) => setSaveEvery(Number(e.target.value))}
             />
           </div>
-          <div className="af-field" style={{ width: 92 }}>
-            <span className="af-label">Rank (Dim)</span>
+          <div className="af-field" style={{ flex: 1 }}>
+            <span className="af-label">Rank</span>
             <select className="af-select" value={networkDim} onChange={(e) => setNetworkDim(Number(e.target.value))}>
               <option value={16}>16</option>
               <option value={32}>32</option>
               <option value={64}>64</option>
             </select>
           </div>
-          <div className="af-field" style={{ width: 92 }}>
+          <div className="af-field" style={{ flex: 1 }}>
             <span className="af-label">Alpha</span>
             <select
               className="af-select"
@@ -240,9 +333,9 @@ export const TrainTab: React.FC<Props> = ({
           <div className="af-field" style={{ flex: 1 }}>
             <span className="af-label">优化器</span>
             <select className="af-select" value={optimizer} onChange={(e) => setOptimizer(e.target.value)}>
-              <option value="AdamW8bit">AdamW8bit (推荐·稳健省显存)</option>
+              <option value="AdamW8bit">AdamW8bit (推荐)</option>
               <option value="pytorch_optimizer.CAME">CAME</option>
-              <option value="Prodigy">Prodigy (自适应LR=1.0)</option>
+              <option value="Prodigy">Prodigy (LR=1.0)</option>
             </select>
           </div>
           <div className="af-field" style={{ width: 130 }}>
@@ -256,13 +349,19 @@ export const TrainTab: React.FC<Props> = ({
           </div>
         </div>
 
-        <label className="af-row" style={{ fontSize: 12, cursor: "pointer" }}>
-          <input type="checkbox" checked={autoUnassign} onChange={(e) => setAutoUnassign(e.target.checked)} />
-          🛡️ 完训且权重同步云盘后自动释放 Colab GPU（若想训完立即同卡试丹请取消勾选）
+        <label className="af-row" style={{ fontSize: 12, color: "var(--af-text-muted)", cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            checked={autoUnassign}
+            onChange={(e) => setAutoUnassign(e.target.checked)}
+            style={{ accentColor: "var(--af-accent)" }}
+          />
+          <span>训练完成且同步云盘后自动释放 Colab GPU</span>
         </label>
 
         <div className="af-row">
           <button
+            type="button"
             className="af-btn primary"
             disabled={busy || !colab.connected || Boolean(tj?.active)}
             onClick={() =>
@@ -280,31 +379,32 @@ export const TrainTab: React.FC<Props> = ({
               })
             }
           >
-            🚀 停 ComfyUI 并启动云端炼丹
+            启动云端训练
           </button>
 
           {tj?.active && (
-            <button className="af-btn danger" disabled={busy} onClick={onStopTrain}>
-              ⏹️ 提前早停
+            <button type="button" className="af-btn danger" disabled={busy} onClick={onStopTrain}>
+              提前停止
             </button>
           )}
 
           <button
+            type="button"
             className="af-btn"
             disabled={busy || !colab.connected}
             onClick={onSwitchToInferenceTest}
-            title="在同一张 Colab GPU 上关闭训练器、自动装载刚转换好的 ComfyUI 格式新 LoRA 并启动无头 ComfyUI"
           >
-            🧪 一键切回 ComfyUI 现场试丹
+            切回 ComfyUI 现场试丹
           </button>
         </div>
       </div>
 
-      <div className="af-card">
-        <div className="af-card-title">
-          <span>📈 实时训练遥测与防过拟合监控</span>
+      <div className="af-pane-col">
+        <div className="af-pane-title">
+          <span>训练进度与收敛监控</span>
           {canSendMessage && tj && (
             <button
+              type="button"
               className="af-chip"
               onClick={() =>
                 onAskAgentAction(
@@ -312,7 +412,8 @@ export const TrainTab: React.FC<Props> = ({
                 )
               }
             >
-              🩺 让 Agent 诊断过拟合
+              <IconSparkle size={12} />
+              <span>诊断过拟合</span>
             </button>
           )}
         </div>
@@ -323,29 +424,30 @@ export const TrainTab: React.FC<Props> = ({
           <div className="af-alert">
             <div>
               任务: <strong>{tj.outputName || "未启动"}</strong> · 状态:{" "}
-              <strong>{tj.active ? "🔥 训练进行中" : "已结束/待机"}</strong>
+              <strong>{tj.active ? "训练运行中" : "待机 / 已完成"}</strong>
             </div>
-            <div>
-              进度: Step {tj.step} / {tj.totalSteps} · Epoch {tj.epoch} / {tj.totalEpochs} · 已产出 Checkpoint:{" "}
-              {tj.checkpoints.length} 个（自动同步 <code>comfyui_format</code>）
+            <div style={{ color: "var(--af-text-muted)", marginTop: 3 }}>
+              Step {tj.step} / {tj.totalSteps} · Epoch {tj.epoch} / {tj.totalEpochs} · 已保存 Checkpoint:{" "}
+              {tj.checkpoints.length} 个
             </div>
           </div>
         )}
 
         {tj?.samples && tj.samples.length > 0 && (
           <div className="af-field">
-            <span className="af-label">分阶段验证样图（点击查看固定种子演进对比）</span>
+            <span className="af-label">阶段采样预览</span>
             <div className="af-row">
               {tj.samples.map((s) => (
                 <button
                   key={s.path}
+                  type="button"
                   className="af-chip"
                   onClick={async () => {
                     const url = await onFetchTrainSample(s.path);
                     if (url) setSamplePreviewUrl(url);
                   }}
                 >
-                  🖼️ {s.name}
+                  {s.name}
                 </button>
               ))}
             </div>
@@ -353,7 +455,7 @@ export const TrainTab: React.FC<Props> = ({
         )}
 
         {samplePreviewUrl && (
-          <div className="af-preview-box">
+          <div className="af-preview-box" style={{ flex: 1 }}>
             <img className="af-preview-img" src={samplePreviewUrl} alt="Training sample" />
           </div>
         )}

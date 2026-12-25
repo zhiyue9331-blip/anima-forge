@@ -14,8 +14,11 @@ import os
 import re
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -61,6 +64,16 @@ class DaemonState:
         self.comfy_proc: Optional[subprocess.Popen] = None
         self.train_proc: Optional[subprocess.Popen] = None
         self.logs: List[str] = []
+
+        # 推理节点级实时遥测（通过本地 127.0.0.1:8188/ws 捕获，驱动前端单趟分段加权进度）
+        self.infer_job: Dict[str, Any] = {
+            "active": False,
+            "prompt_id": "",
+            "node": None,
+            "step": 0,
+            "max_steps": 0,
+            "updated_at": 0.0,
+        }
 
         # 训练遥测数据
         self.train_job: Dict[str, Any] = {
@@ -303,7 +316,11 @@ def ensure_comfyui_installed(variants: List[str]) -> str:
 
     if not os.path.exists(os.path.join(COMFY_DIR, "main.py")):
         STATE.log("📥 正在克隆官方最新版 ComfyUI...")
-        run_logged_cmd(["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", COMFY_DIR])
+        # 云盘同步可能已创建 models/loras，git 无法直接克隆到非空目录。
+        with tempfile.TemporaryDirectory(dir=WORK_ROOT) as staging:
+            run_logged_cmd(["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", staging])
+            shutil.copytree(staging, COMFY_DIR, dirs_exist_ok=True,
+                            copy_function=lambda src, dst: dst if os.path.exists(dst) else shutil.copy2(src, dst))
 
     if not os.path.exists(py_bin):
         STATE.log("🐍 使用 uv 构建独立 Python 3.11 环境...")
@@ -745,6 +762,207 @@ def switch_to_training_worker(cfg: Dict[str, Any]) -> None:
             STATE.status_message = f"训练启动失败: {exc}"
 
 
+def _handle_comfy_ws_message(raw_text: str) -> None:
+    """解析 ComfyUI 原生 WebSocket 节点事件，实时同步当前推理所处节点与步进。"""
+    try:
+        msg = json.loads(raw_text)
+    except Exception:
+        return
+    if not isinstance(msg, dict):
+        return
+
+    mtype = msg.get("type")
+    data = msg.get("data")
+    if not isinstance(data, dict):
+        return
+
+    now = time.time()
+    with STATE.lock:
+        cur = STATE.infer_job
+        pid = str(data.get("prompt_id") or cur.get("prompt_id") or "")
+        if mtype == "execution_start":
+            STATE.infer_job = {
+                "active": True,
+                "prompt_id": pid,
+                "node": "start",
+                "step": 0,
+                "max_steps": 0,
+                "updated_at": now,
+            }
+        elif mtype == "executing":
+            node = data.get("node")
+            if node is None:
+                STATE.infer_job = {
+                    "active": False,
+                    "prompt_id": pid,
+                    "node": None,
+                    "step": cur.get("step", 0),
+                    "max_steps": cur.get("max_steps", 0),
+                    "updated_at": now,
+                }
+            else:
+                STATE.infer_job = {
+                    "active": True,
+                    "prompt_id": pid,
+                    "node": str(node),
+                    "step": 0,
+                    "max_steps": 0,
+                    "updated_at": now,
+                }
+        elif mtype == "progress":
+            node = data.get("node")
+            STATE.infer_job = {
+                "active": True,
+                "prompt_id": pid,
+                "node": str(node) if node is not None else cur.get("node"),
+                "step": int(data.get("value") or 0),
+                "max_steps": int(data.get("max") or 0),
+                "updated_at": now,
+            }
+        elif mtype in ("execution_error", "execution_interrupted"):
+            STATE.infer_job = {
+                "active": False,
+                "prompt_id": pid,
+                "node": "error",
+                "step": cur.get("step", 0),
+                "max_steps": cur.get("max_steps", 0),
+                "updated_at": now,
+            }
+
+
+def _build_masked_ws_frame(opcode: int, payload: bytes = b"") -> bytes:
+    """构造客户端发往本地 ComfyUI 的掩码控制帧（用于 Ping/Pong 保活）。"""
+    mask_key = os.urandom(4)
+    plen = len(payload)
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    if plen < 126:
+        header.append(0x80 | plen)
+    elif plen < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", plen))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", plen))
+    masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return bytes(header) + mask_key + masked
+
+
+def comfy_ws_progress_loop() -> None:
+    """后台纯标准库 WebSocket 监听线程：订阅 127.0.0.1:8188/ws?clientId=anima-forge-mcp 节点进度。"""
+    while True:
+        if (
+            STATE.mode != "ready_inference"
+            or STATE.comfy_proc is None
+            or STATE.comfy_proc.poll() is not None
+        ):
+            time.sleep(1.5)
+            continue
+
+        sock: Optional[socket.socket] = None
+        try:
+            sock = socket.create_connection(("127.0.0.1", COMFY_PORT), timeout=5.0)
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = (
+                f"GET /ws?clientId=anima-forge-mcp HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{COMFY_PORT}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(req)
+
+            raw_hdr = bytearray()
+            while b"\r\n\r\n" not in raw_hdr:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise EOFError("WebSocket 握手提前断开")
+                raw_hdr.extend(chunk)
+                if len(raw_hdr) > 32768:
+                    raise RuntimeError("WebSocket 响应头过长")
+
+            sep_idx = raw_hdr.index(b"\r\n\r\n")
+            hdr_head = bytes(raw_hdr[:sep_idx]).splitlines()[0]
+            if b" 101 " not in hdr_head:
+                raise RuntimeError("WebSocket 升级未返回 101")
+
+            buf = bytearray(raw_hdr[sep_idx + 4 :])
+            sock.settimeout(25.0)
+
+            def _recv_exact(n: int, allow_idle_ping: bool = False) -> bytes:
+                while len(buf) < n:
+                    try:
+                        chunk = sock.recv(8192)
+                    except socket.timeout:
+                        if allow_idle_ping and len(buf) == 0:
+                            sock.sendall(_build_masked_ws_frame(0x9, b"af"))
+                            continue
+                        raise
+                    if not chunk:
+                        raise EOFError("WebSocket 连接关闭")
+                    buf.extend(chunk)
+                out = bytes(buf[:n])
+                del buf[:n]
+                return out
+
+            frag_opcode = 0
+            frag_buf = bytearray()
+
+            while STATE.mode == "ready_inference":
+                b0, b1 = _recv_exact(2, allow_idle_ping=True)
+                fin = (b0 & 0x80) != 0
+                opcode = b0 & 0x0F
+                masked = (b1 & 0x80) != 0
+                plen = b1 & 0x7F
+
+                if plen == 126:
+                    (plen,) = struct.unpack("!H", _recv_exact(2))
+                elif plen == 127:
+                    (plen,) = struct.unpack("!Q", _recv_exact(8))
+
+                if plen > 32 * 1024 * 1024:
+                    raise RuntimeError("单帧体积超出安全上限")
+
+                mask_key = _recv_exact(4) if masked else b""
+                payload = _recv_exact(plen) if plen > 0 else b""
+                if masked and payload:
+                    payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+
+                # 控制帧可穿插在分片之间
+                if opcode == 0x8:
+                    break
+                if opcode == 0x9:
+                    sock.sendall(_build_masked_ws_frame(0xA, payload[:125]))
+                    continue
+                if opcode == 0xA:
+                    continue
+
+                if opcode in (0x1, 0x2):
+                    frag_opcode = opcode
+                    frag_buf.clear()
+                    if frag_opcode == 0x1:
+                        frag_buf.extend(payload)
+                elif opcode == 0x0 and frag_opcode == 0x1:
+                    frag_buf.extend(payload)
+
+                if fin and frag_opcode == 0x1:
+                    text = frag_buf.decode("utf-8", errors="ignore")
+                    frag_buf.clear()
+                    frag_opcode = 0
+                    _handle_comfy_ws_message(text)
+                elif fin:
+                    frag_opcode = 0
+                    frag_buf.clear()
+        except Exception:
+            time.sleep(1.5)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+
 def watchdog_loop() -> None:
     """后台看门狗：空闲超时自动释放 Colab 运行时，防止忘记关机白烧 CU。"""
     while True:
@@ -792,6 +1010,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     "last_error": STATE.last_error,
                     "gpu": query_gpu_info(),
                     "assets": scan_drive_assets(),
+                    "infer_job": dict(STATE.infer_job),
                     "train_job": STATE.train_job,
                     "watchdog": {
                         "enabled": STATE.watchdog_enabled,
@@ -888,6 +1107,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
 def main() -> None:
     os.makedirs(WORK_ROOT, exist_ok=True)
     threading.Thread(target=watchdog_loop, daemon=True).start()
+    threading.Thread(target=comfy_ws_progress_loop, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", DAEMON_PORT), DaemonHandler)
     STATE.log(f"🔥 Anima Forge 远端双态守护进程已启动: http://127.0.0.1:{DAEMON_PORT}")
     server.serve_forever()

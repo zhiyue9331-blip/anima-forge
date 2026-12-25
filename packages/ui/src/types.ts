@@ -8,6 +8,10 @@ export type WorkspaceTab = "create" | "train" | "edit" | "gallery" | "settings";
 
 export type AnimaRating = "safe" | "sensitive" | "nsfw" | "explicit";
 
+export type EditMode = "inpaint" | "detailer" | "semantic";
+
+export type DetailerTarget = "eyes" | "hands" | "custom";
+
 export interface LoraMount {
   name: string;
   strengthModel: number;
@@ -19,7 +23,7 @@ export interface GalleryItem {
   parentId: string | null;
   createdAt: string;
   provider: ProviderId;
-  mode: "txt2img" | "inpaint" | "semantic_edit" | "import";
+  mode: "txt2img" | "inpaint" | "detailer" | "semantic_edit" | "import";
   prompt: string;
   negativePrompt: string;
   editInstruction?: string;
@@ -119,6 +123,66 @@ export interface PublicSettings {
   hasOpenaiApiKey: boolean;
 }
 
+export interface WorkbenchCreateDraft {
+  provider?: ProviderId;
+  baseModel?: string;
+  prompt?: string;
+  negativePrompt?: string;
+  loras?: LoraMount[];
+  width?: number;
+  height?: number;
+  steps?: number;
+  cfg?: number;
+  sampler?: string;
+  seed?: number;
+  rating?: AnimaRating;
+  directDownload?: boolean;
+  skipGallery?: boolean;
+  expandAdvanced?: boolean;
+}
+
+export interface WorkbenchEditDraft {
+  sourceGalleryId?: string;
+  editMode?: EditMode;
+  detailerTarget?: DetailerTarget;
+  provider?: ProviderId;
+  prompt?: string;
+  negativePrompt?: string;
+  denoise?: number;
+  steps?: number;
+  cfg?: number;
+  cropFactor?: number;
+  guideSize?: number;
+  maskDilation?: number;
+  blendFeather?: number;
+  mergeRegions?: boolean;
+}
+
+export interface WorkbenchTrainDraft {
+  projectName?: string;
+  triggerWord?: string;
+  customDir?: string;
+  numRepeats?: number;
+  maxTrainEpochs?: number;
+  saveEveryNEpochs?: number;
+  networkDim?: number;
+  networkAlpha?: number;
+  optimizer?: "AdamW8bit" | "Prodigy" | "pytorch_optimizer.CAME";
+  learningRate?: string;
+  autoUnassignAfterTrain?: boolean;
+}
+
+export interface WorkbenchDraft {
+  revision: number;
+  updatedAt: string;
+  targetTab?: WorkspaceTab;
+  merge: boolean;
+  note?: string;
+  create?: WorkbenchCreateDraft;
+  edit?: WorkbenchEditDraft;
+  train?: WorkbenchTrainDraft;
+}
+
 export interface WorkspaceSnapshot {
   initialTab?: WorkspaceTab;
   settings: PublicSettings;
@@ -130,4 +194,5 @@ export interface WorkspaceSnapshot {
   };
   gallery: GalleryItem[];
   datasetProjects: string[];
+  workbenchDraft?: WorkbenchDraft;
 }

@@ -2,7 +2,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AppSettings, DriveModelAsset, PublicSettingsView, SecretStore } from "./types.js";
+import type {
+  AppSettings,
+  DriveModelAsset,
+  PublicSettingsView,
+  SecretStore,
+  WorkbenchCreateDraft,
+  WorkbenchDraft,
+  WorkbenchEditDraft,
+  WorkbenchTrainDraft,
+  WorkspaceTab
+} from "./types.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -52,6 +62,9 @@ export class ConfigManager {
   public readonly dataDir: string;
   private readonly settingsPath: string;
   private readonly secretsPath: string;
+  private readonly workbenchDraftPath: string;
+  private cachedDraft: WorkbenchDraft | null = null;
+  private cachedDraftMtimeMs = -1;
 
   constructor() {
     // 编译后位于 plugin-bundle/bin/anima-forge-server.mjs，开发态位于 packages/server/src
@@ -59,15 +72,18 @@ export class ConfigManager {
       ? path.resolve(__dirname, "..")
       : path.resolve(__dirname, "../../../plugin-bundle");
 
+    const agyPluginDataDir = path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "anima-forge");
+    const defaultDataDir = fs.existsSync(agyPluginDataDir)
+      ? agyPluginDataDir
+      : path.join(os.homedir(), ".gemini", "anima-forge-data");
+
     this.pluginRoot = parseCliArg("--plugin-root") || process.env.ANIMA_FORGE_PLUGIN_ROOT || defaultRoot;
-    this.dataDir =
-      parseCliArg("--data-dir") ||
-      process.env.ANIMA_FORGE_DATA_DIR ||
-      path.join(os.homedir(), ".gemini", "anima-forge-data");
+    this.dataDir = parseCliArg("--data-dir") || process.env.ANIMA_FORGE_DATA_DIR || defaultDataDir;
 
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.settingsPath = path.join(this.dataDir, "settings.json");
     this.secretsPath = path.join(this.dataDir, "secrets.json");
+    this.workbenchDraftPath = path.join(this.dataDir, "workbench_draft.json");
   }
 
   public get uiHtmlPath(): string {
@@ -166,6 +182,96 @@ export class ConfigManager {
       hasGeminiApiKey: Boolean(secrets.geminiApiKey),
       hasOpenaiApiKey: Boolean(secrets.openaiApiKey)
     };
+  }
+
+  /**
+   * 读取工作台持久化草稿（带 mtimeMs 内存缓存，高频轮询零 JSON 解析开销）
+   */
+  public getWorkbenchDraft(): WorkbenchDraft {
+    try {
+      if (!fs.existsSync(this.workbenchDraftPath)) {
+        return { revision: 0, updatedAt: "", merge: true };
+      }
+      const st = fs.statSync(this.workbenchDraftPath);
+      if (this.cachedDraft && st.mtimeMs === this.cachedDraftMtimeMs) {
+        return this.cachedDraft;
+      }
+      const parsed = JSON.parse(fs.readFileSync(this.workbenchDraftPath, "utf-8")) as Partial<WorkbenchDraft>;
+      const draft: WorkbenchDraft = {
+        revision: typeof parsed.revision === "number" ? parsed.revision : 0,
+        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
+        targetTab: parsed.targetTab,
+        merge: parsed.merge !== false,
+        note: parsed.note,
+        create: parsed.create,
+        edit: parsed.edit,
+        train: parsed.train
+      };
+      this.cachedDraft = draft;
+      this.cachedDraftMtimeMs = st.mtimeMs;
+      return draft;
+    } catch {
+      return { revision: 0, updatedAt: "", merge: true };
+    }
+  }
+
+  /**
+   * 写入模型下发的工作台提示词与参数草稿，并递增 revision 触发前端实时同步
+   */
+  public saveWorkbenchDraft(update: {
+    targetTab?: WorkspaceTab;
+    merge?: boolean;
+    note?: string;
+    create?: WorkbenchCreateDraft;
+    edit?: WorkbenchEditDraft;
+    train?: WorkbenchTrainDraft;
+  }): WorkbenchDraft {
+    const current = this.getWorkbenchDraft();
+    const shouldMerge = update.merge !== false;
+
+    const stripUndefined = <T extends Record<string, any>>(obj?: T): T | undefined => {
+      if (!obj) return undefined;
+      const out: Record<string, any> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (v !== undefined) {
+          out[k] = v;
+        }
+      }
+      return Object.keys(out).length > 0 ? (out as T) : undefined;
+    };
+
+    const nextCreate = shouldMerge
+      ? stripUndefined({ ...(current.create || {}), ...(stripUndefined(update.create) || {}) })
+      : stripUndefined(update.create);
+
+    const nextEdit = shouldMerge
+      ? stripUndefined({ ...(current.edit || {}), ...(stripUndefined(update.edit) || {}) })
+      : stripUndefined(update.edit);
+
+    const nextTrain = shouldMerge
+      ? stripUndefined({ ...(current.train || {}), ...(stripUndefined(update.train) || {}) })
+      : stripUndefined(update.train);
+
+    const nextDraft: WorkbenchDraft = {
+      revision: (current.revision || 0) + 1,
+      updatedAt: new Date().toISOString(),
+      targetTab: update.targetTab,
+      merge: shouldMerge,
+      note: update.note,
+      create: nextCreate,
+      edit: nextEdit,
+      train: nextTrain
+    };
+
+    fs.writeFileSync(this.workbenchDraftPath, JSON.stringify(nextDraft, null, 2), "utf-8");
+    try {
+      const st = fs.statSync(this.workbenchDraftPath);
+      this.cachedDraft = nextDraft;
+      this.cachedDraftMtimeMs = st.mtimeMs;
+    } catch {
+      this.cachedDraft = nextDraft;
+    }
+    return nextDraft;
   }
 
   /**

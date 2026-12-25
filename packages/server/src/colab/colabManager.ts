@@ -3,7 +3,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { promisify } from "node:util";
 import type { ConfigManager } from "../config.js";
-import type { ColabRuntimeStatus, DriveModelAsset, TrainJobTelemetry } from "../types.js";
+import type { ColabRuntimeStatus, DriveModelAsset, InferJobTelemetry, TrainJobTelemetry } from "../types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -14,32 +14,58 @@ export class ColabManager {
   private bridgeProc: ChildProcess | null = null;
   private loginProc: ChildProcess | null = null;
   private driveMountProc: ChildProcess | null = null;
+  private driveMountEndpoint = "";
   private pendingAuthUrl: string | null = null;
   private pendingDriveAuthUrl: string | null = null;
+  private mountError = "";
   private bridgeUrl = "";
+  private account: Pick<ColabRuntimeStatus, "loggedIn" | "assignments" | "ccu"> = {
+    loggedIn: false, assignments: []
+  };
+  private statusVersion = 0;
+  private accountNotice = "";
+  private bridgeEndpoint = "";
   private activeEndpoint = "";
   private activeAccelerator = "";
+  private lastRemoteAssetsCache: { ts: number; endpoint: string; assets: Record<string, any> } | null = null;
   private lastTakeoverHint: { needWebTakeover: boolean; colabUrl: string; message: string } | null = null;
 
   constructor(private readonly config: ConfigManager) {
     process.on("exit", () => {
       this.stopLocalBridge();
-      if (this.loginProc && this.loginProc.exitCode === null) {
-        try {
-          this.loginProc.kill();
-        } catch {}
-      }
+      this.killProcessTree(this.loginProc);
+      this.killProcessTree(this.driveMountProc);
     });
   }
 
   /**
-   * 在宿主操作系统前台打开默认浏览器（兼容 Windows / macOS / Linux，避免 windowsHide 吞掉浏览器焦点）
+   * 彻底终止子进程树（解决 Windows 下 uv.exe -> python.exe 多级子进程残留占端口的问题）
+   */
+  private killProcessTree(proc: ChildProcess | null): void {
+    if (!proc || proc.exitCode !== null) return;
+    try {
+      if (process.platform === "win32" && proc.pid) {
+        spawn("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
+          windowsHide: true,
+          stdio: "ignore"
+        }).unref();
+      } else {
+        proc.kill();
+      }
+    } catch {
+      // 忽略进程已退出的异常
+    }
+  }
+
+  /**
+   * 在宿主操作系统前台打开默认浏览器（通过 Python webbrowser/ShellExecuteW 传参，绝不因长 OAuth URL 的 & 字符截断失效）
    */
   private openBrowserOnHost(url: string): void {
     try {
       if (process.platform === "win32") {
-        spawn("rundll32.exe", ["url.dll,FileProtocolHandler", url], {
+        spawn("uv", ["run", "python", "-c", "import sys, webbrowser; webbrowser.open(sys.argv[1])", url], {
           detached: true,
+          windowsHide: true,
           stdio: "ignore"
         }).unref();
       } else if (process.platform === "darwin") {
@@ -66,11 +92,24 @@ export class ColabManager {
   private async runBridgeCmd(args: string[], timeoutMs = 120_000): Promise<Record<string, unknown>> {
     const uvArgs = ["run", "--with", "google-colab-cli", "python", this.bridgeScript, ...args];
     try {
-      const { stdout } = await execFileAsync("uv", uvArgs, {
-        timeout: timeoutMs,
+      const job = execFileAsync("uv", uvArgs, {
+        env: args[0] === "assign"
+          ? { ...process.env, COLAB_CLI_ASSIGN_RETRIES: process.env.COLAB_CLI_ASSIGN_RETRIES ?? "0" }
+          : process.env,
         maxBuffer: 10 * 1024 * 1024,
         windowsHide: true
       });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        this.killProcessTree(job.child);
+      }, timeoutMs);
+      const { stdout } = await job.catch((error) => {
+        if (timedOut) throw new Error(args[0] === "assign"
+          ? "GPU 申请超时，请先刷新状态，若已有实例请点击接管。"
+          : "Colab " + args[0] + " 超时");
+        throw error;
+      }).finally(() => clearTimeout(timer));
       const lines = stdout
         .split(/\r?\n/)
         .map((l) => l.trim())
@@ -105,19 +144,29 @@ export class ColabManager {
   }
 
   /**
-   * 确保本地 127.0.0.1 HTTP-over-WS 桥接守护子进程在线
+   * 确保本地 127.0.0.1 HTTP-over-WS 桥接守护子进程在线，且绑定的 endpoint 与当前目标实例严格一致
    */
   public async ensureLocalBridge(endpoint?: string): Promise<string> {
     const targetEp = endpoint || this.activeEndpoint;
     if (this.bridgeUrl && this.bridgeProc && this.bridgeProc.exitCode === null) {
-      try {
-        const res = await fetch(`${this.bridgeUrl}/bridge/health`, { signal: AbortSignal.timeout(2500) });
-        if (res.ok) {
-          return this.bridgeUrl;
+      if (!targetEp || !this.bridgeEndpoint || this.bridgeEndpoint === targetEp) {
+        try {
+          const res = await fetch(`${this.bridgeUrl}/bridge/health`, { signal: AbortSignal.timeout(2500) });
+          if (res.ok) {
+            const pkt = (await res.json()) as { ok?: boolean; endpoint?: string };
+            if (!targetEp || !pkt.endpoint || pkt.endpoint === targetEp) {
+              if (pkt.endpoint) {
+                this.bridgeEndpoint = pkt.endpoint;
+                this.activeEndpoint = pkt.endpoint;
+              }
+              return this.bridgeUrl;
+            }
+          }
+        } catch {
+          // 健康检查失败则清理并重建桥接
         }
-      } catch {
-        this.stopLocalBridge();
       }
+      this.stopLocalBridge();
     }
 
     this.stopLocalBridge();
@@ -145,7 +194,9 @@ export class ColabManager {
             const pkt = JSON.parse(trimmed) as { ok?: boolean; bridge_url?: string; endpoint?: string; error?: string };
             if (pkt.ok && pkt.bridge_url) {
               clearTimeout(timer);
-              this.activeEndpoint = pkt.endpoint || targetEp;
+              const resolvedEp = pkt.endpoint || targetEp;
+              this.activeEndpoint = resolvedEp;
+              this.bridgeEndpoint = resolvedEp;
               resolve(pkt.bridge_url);
             } else if (pkt.error) {
               clearTimeout(timer);
@@ -168,15 +219,10 @@ export class ColabManager {
   }
 
   public stopLocalBridge(): void {
-    if (this.bridgeProc && this.bridgeProc.exitCode === null) {
-      try {
-        this.bridgeProc.kill();
-      } catch {
-        // 忽略进程已退出的异常
-      }
-    }
+    this.killProcessTree(this.bridgeProc);
     this.bridgeProc = null;
     this.bridgeUrl = "";
+    this.bridgeEndpoint = "";
   }
 
   /**
@@ -256,6 +302,11 @@ export class ColabManager {
             this.pendingAuthUrl = pkt.auth_url;
             resolve(pkt.auth_url);
           } else if (pkt.event === "completed") {
+            if (pkt.ok && pkt.logged_in) {
+              this.statusVersion++;
+              this.accountNotice = "";
+              this.account = { loggedIn: true, assignments: [] };
+            }
             this.pendingAuthUrl = null;
             this.loginProc = null;
             if (!pkt.ok) {
@@ -304,7 +355,11 @@ export class ColabManager {
 
     if (!opts.adoptExisting) {
       // 检查当前账号是否已有一个活跃 GPU 实例，若有则直接无感复用，避免重复开卡报错
-      const existingStatus = await this.runBridgeCmd(["status"], 20_000);
+      const existingStatus = await this.probeAccount();
+      if (this.accountNotice || !this.account.loggedIn) {
+        const status = await this.getStatus(false);
+        return { ok: false, message: this.accountNotice || status.statusMessage, status };
+      }
       const existingList = (existingStatus.assignments as Array<Record<string, unknown>>) || [];
       const activeGpu = existingList.find(
         (a) => String(a.accelerator || "NONE").toUpperCase() !== "NONE"
@@ -393,11 +448,32 @@ export class ColabManager {
   }
 
   /**
-   * 触发 Google Drive 挂载；若需首次网页确认，在 6 秒内捕获并返回 driveAuthUrl 供前端 openLink 直接打开
+   * 触发 Google Drive 挂载；若需首次网页确认，立即唤起前台浏览器并返回 driveAuthUrl 供前端展示
    */
   public async triggerDriveMount(): Promise<{ ok: boolean; mounted: boolean; driveAuthUrl?: string | null; message: string }> {
+    if (this.pendingDriveAuthUrl && this.driveMountProc?.stdin?.writable) {
+      this.driveMountProc.stdin.end("confirmed\n");
+      this.pendingDriveAuthUrl = null;
+      return { ok: true, mounted: false, message: "正在确认 Google Drive 授权" };
+    }
+    // 先探测远端是否其实已经挂载完成
+    try {
+      const curSt = await this.getStatus(false);
+      if (curSt.connected && curSt.driveMounted) {
+        this.pendingDriveAuthUrl = null;
+        try {
+          await this.reloadLoras();
+        } catch {}
+        return {
+          ok: true,
+          mounted: true,
+          driveAuthUrl: null,
+          message: "✅ Google Drive 已挂载，云盘 LoRA 已同步至 ComfyUI！"
+        };
+      }
+    } catch {}
+
     const ep = this.activeEndpoint;
-    const settings = this.config.getSettings();
     this.startDriveMountAndInferenceAsync(ep, null);
 
     // 等待最多 8 秒捕获 drive_auth_url 或直接挂载完成
@@ -408,7 +484,7 @@ export class ColabManager {
           ok: true,
           mounted: false,
           driveAuthUrl: this.pendingDriveAuthUrl,
-          message: "请在打开的浏览器页面点击「允许」，完成后将自动把云盘 LoRA 同步至 ComfyUI。"
+          message: "已在浏览器打开 Google Drive 授权页，点击「允许」后将自动同步云盘 LoRA。"
         };
       }
       if (!this.driveMountProc) {
@@ -417,15 +493,12 @@ export class ColabManager {
       await new Promise((r) => setTimeout(r, 400));
     }
 
-    try {
-      await this.reloadLoras();
-    } catch {}
     const st = await this.getStatus(false);
     return {
-      ok: true,
+      ok: !this.mountError,
       mounted: Boolean(st.driveMounted),
       driveAuthUrl: this.pendingDriveAuthUrl,
-      message: st.driveMounted ? "✅ Google Drive 已挂载，云盘 LoRA 已同步至 ComfyUI！" : "正在挂载 Google Drive..."
+      message: this.mountError || (st.driveMounted ? "Google Drive 已挂载" : "正在挂载 Google Drive...")
     };
   }
 
@@ -434,13 +507,22 @@ export class ColabManager {
    */
   public startDriveMountAndInferenceAsync(endpoint: string, autoVariants: string[] | null): void {
     if (this.driveMountProc && this.driveMountProc.exitCode === null) {
-      return;
+      if (!endpoint || !this.driveMountEndpoint || this.driveMountEndpoint === endpoint) {
+        return;
+      }
+      // 实例已切换，清理旧实例残留的挂载进程
+      this.killProcessTree(this.driveMountProc);
+      this.driveMountProc = null;
+      this.pendingDriveAuthUrl = null;
     }
 
+    this.driveMountEndpoint = endpoint;
+    this.mountError = "";
     const args = ["run", "--with", "google-colab-cli", "python", this.bridgeScript, "mount-drive"];
     if (endpoint) args.push("--endpoint", endpoint);
 
-    const child = spawn("uv", args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const child = spawn("uv", args, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    child.stdin.on("error", () => {});
     this.driveMountProc = child;
 
     const rl = readline.createInterface({ input: child.stdout! });
@@ -448,11 +530,15 @@ export class ColabManager {
       const trimmed = line.trim();
       if (!trimmed.startsWith("{")) return;
       try {
-        const pkt = JSON.parse(trimmed) as { event?: string; auth_url?: string; mounted?: boolean };
+        if (this.driveMountProc !== child) return;
+        const pkt = JSON.parse(trimmed) as { event?: string; auth_url?: string; mounted?: boolean; error?: string };
         if (pkt.event === "drive_auth_url" && pkt.auth_url) {
           this.pendingDriveAuthUrl = pkt.auth_url;
           this.openBrowserOnHost(pkt.auth_url);
+        } else if (pkt.event === "drive_mounting") {
+          this.pendingDriveAuthUrl = null;
         } else if (typeof pkt.mounted === "boolean") {
+          this.mountError = pkt.mounted ? "" : pkt.error || "云盘挂载失败，请重试";
           this.pendingDriveAuthUrl = null;
           if (pkt.mounted) {
             this.reloadLoras().catch(() => {});
@@ -466,7 +552,9 @@ export class ColabManager {
       }
     });
 
-    child.once("exit", () => {
+    child.once("close", (code) => {
+      if (this.driveMountProc !== child) return;
+      if (code && !this.mountError) this.mountError = "挂载进程异常退出，请重试";
       this.driveMountProc = null;
       this.pendingDriveAuthUrl = null;
     });
@@ -546,8 +634,33 @@ export class ColabManager {
     const stillMissing = needed.filter((name) => !remoteLocalLoras.has(name));
     if (stillMissing.length === 0) return;
 
+    // 免挂云盘兜底：若本机已挂载 Google Drive 桌面版 (如 G:\我的云端硬盘)，直接从本机 6 路并发直推缺失的 LoRA 至 Colab 实例
+    const localAssets = this.config.scanLocalDriveAssets();
+    const pushedNames = new Set<string>();
+    for (const name of stillMissing) {
+      const hit = localAssets.find((a) => a.category === "lora" && a.name === name && a.path);
+      if (!hit || !hit.path) continue;
+      const upArgs = [
+        "upload-file",
+        "--local-path",
+        hit.path,
+        "--remote-path",
+        `/content/ComfyUI/models/loras/${name}`
+      ];
+      if (this.activeEndpoint) {
+        upArgs.push("--endpoint", this.activeEndpoint);
+      }
+      const upRes = await this.runBridgeCmd(upArgs, 300_000);
+      if (upRes.ok) {
+        pushedNames.add(name);
+      }
+    }
+
+    const finalMissing = stillMissing.filter((name) => !pushedNames.has(name));
+    if (finalMissing.length === 0) return;
+
     throw new Error(
-      `云端 ComfyUI 尚未挂载 Google Drive，暂时读不到云盘中的 LoRA (${stillMissing.join(", ")})。请点击面板上方的「☁️ 授权并挂载 Google Drive 云盘 LoRA」按钮在浏览器点击一次允许，或先在下方点「移除」LoRA 直接用 Anima 底模生图。`
+      `云端 ComfyUI 尚未挂载 Google Drive 且本机未找到 LoRA (${finalMissing.join(", ")})。请点击面板上的「授权挂载云盘」按钮在浏览器点击一次允许，或先移除该 LoRA 直接用 Anima 底模生图。`
     );
   }
 
@@ -558,7 +671,12 @@ export class ColabManager {
     this.activeAccelerator = "";
     const args = ["unassign"];
     if (ep) args.push("--endpoint", ep);
-    return this.runBridgeCmd(args, 45_000);
+    const result = await this.runBridgeCmd(args, 45_000);
+    if (result.ok) {
+      this.statusVersion++;
+      this.account.assignments = this.account.assignments.filter(a => ep && a.endpoint !== ep);
+    }
+    return result;
   }
 
   /**
@@ -583,17 +701,23 @@ export class ColabManager {
 
     if (this.bridgeUrl) {
       try {
-        const res = await this.requestRemote(8189, "/status", { timeoutMs: 5000 });
-        if (res.ok) {
-          const data = (await res.json()) as {
-            assets?: {
-              drive_base_models?: Array<{ name: string; size_mb: number; path: string }>;
-              drive_loras?: Array<{ name: string; size_mb: number; path: string }>;
-              local_diffusion_models?: string[];
-              local_loras?: string[];
-            };
-          };
-          for (const b of data.assets?.drive_base_models || []) {
+        let remoteAssets: Record<string, any> | undefined;
+        if (
+          this.lastRemoteAssetsCache &&
+          this.lastRemoteAssetsCache.endpoint === this.activeEndpoint &&
+          Date.now() - this.lastRemoteAssetsCache.ts < 3000
+        ) {
+          remoteAssets = this.lastRemoteAssetsCache.assets;
+        } else {
+          const res = await this.requestRemote(8189, "/status", { timeoutMs: 10_000 });
+          if (res.ok) {
+            const data = (await res.json()) as { assets?: Record<string, any> };
+            remoteAssets = data.assets;
+          }
+        }
+
+        if (remoteAssets) {
+          for (const b of remoteAssets.drive_base_models || []) {
             if (!baseMap.has(b.name)) {
               baseMap.set(b.name, {
                 name: b.name,
@@ -608,7 +732,7 @@ export class ColabManager {
               });
             }
           }
-          for (const l of data.assets?.drive_loras || []) {
+          for (const l of remoteAssets.drive_loras || []) {
             if (!loraMap.has(l.name)) {
               loraMap.set(l.name, {
                 name: l.name,
@@ -616,6 +740,20 @@ export class ColabManager {
                 source: "remote_drive",
                 category: "lora",
                 path: l.path
+              });
+            }
+          }
+          // 远端实例本地 ComfyUI/models/loras 已装载的权重标记为 remote_nvme，即使未挂云盘也可直接使用
+          for (const localLoraName of remoteAssets.local_loras || []) {
+            const existing = loraMap.get(localLoraName);
+            if (existing) {
+              loraMap.set(localLoraName, { ...existing, source: "remote_nvme" });
+            } else {
+              loraMap.set(localLoraName, {
+                name: localLoraName,
+                sizeMb: 0,
+                source: "remote_nvme",
+                category: "lora"
               });
             }
           }
@@ -632,36 +770,82 @@ export class ColabManager {
     };
   }
 
-  public async getStatus(probeCli = true): Promise<ColabRuntimeStatus> {
-    let loggedIn = Boolean(this.bridgeUrl);
-    let assignments: ColabRuntimeStatus["assignments"] = [];
-    let ccu: ColabRuntimeStatus["ccu"] = undefined;
+  private async probeAccount() {
+    const version = ++this.statusVersion;
+    const cliSt = await this.runBridgeCmd(["status"], 20_000);
+    if (version !== this.statusVersion) return cliSt;
+    if (typeof cliSt.logged_in !== "boolean" || cliSt.reason) {
+      this.accountNotice = "暂时无法验证 Google 授权，请稍后刷新状态";
+      return cliSt;
+    }
+    this.accountNotice = "";
+    if (!cliSt.logged_in) {
+      this.account = { loggedIn: false, assignments: [] };
+      return cliSt;
+    }
+    let ccu: ColabRuntimeStatus["ccu"];
+    const rawCcu = cliSt.ccu as Record<string, unknown> | undefined;
+    if (cliSt.api_unavailable || rawCcu?.list_warning) {
+      this.account.loggedIn = true;
+      this.accountNotice = "已读取 Google 凭证，暂时无法查询 Colab 实例，请稍后刷新";
+      return cliSt;
+    }
+    if (rawCcu) {
+      ccu = {
+        tier: rawCcu.tier ? String(rawCcu.tier) : undefined,
+        paidBalance: typeof rawCcu.paid_balance === "number" ? rawCcu.paid_balance : null,
+        freeQuota: typeof rawCcu.free_quota === "number" ? rawCcu.free_quota : null
+      };
+    }
+    const rawAssigns = (cliSt.assignments as Array<Record<string, unknown>>) || [];
+    const assignments = rawAssigns.map((a) => ({
+      endpoint: String(a.endpoint || ""),
+      accelerator: String(a.accelerator || "NONE"),
+      variant: String(a.variant || "DEFAULT"),
+      machineShape: String(a.machine_shape || "")
+    }));
 
-    if (probeCli) {
-      const cliSt = await this.runBridgeCmd(["status"], 20_000);
-      loggedIn = Boolean(cliSt.logged_in);
-      const rawCcu = cliSt.ccu as Record<string, unknown> | undefined;
-      if (rawCcu) {
-        ccu = {
-          tier: rawCcu.tier ? String(rawCcu.tier) : undefined,
-          paidBalance: typeof rawCcu.paid_balance === "number" ? rawCcu.paid_balance : null,
-          freeQuota: typeof rawCcu.free_quota === "number" ? rawCcu.free_quota : null
-        };
+    this.account = { loggedIn: true, ccu, assignments };
+    return cliSt;
+  }
+
+  public async getStatus(probeCli = true): Promise<ColabRuntimeStatus> {
+    if (probeCli) await this.probeAccount();
+    const { loggedIn, assignments, ccu } = this.account;
+    if (probeCli && loggedIn && !this.accountNotice) {
+      const activeGpu = assignments.find((a) => a.accelerator.toUpperCase() !== "NONE" && a.endpoint);
+      if (activeGpu && (!this.bridgeUrl || this.bridgeEndpoint !== activeGpu.endpoint)) {
+        this.activeEndpoint = activeGpu.endpoint;
+        this.activeAccelerator = activeGpu.accelerator;
+        try {
+          await this.ensureLocalBridge(activeGpu.endpoint);
+        } catch {
+          // 远端尚未注入守护进程时保持待接管摘要
+        }
+      } else if (assignments.length === 0 && this.bridgeUrl) {
+        this.stopLocalBridge();
+        this.activeEndpoint = "";
+        this.activeAccelerator = "";
       }
-      const rawAssigns = (cliSt.assignments as Array<Record<string, unknown>>) || [];
-      assignments = rawAssigns.map((a) => ({
-        endpoint: String(a.endpoint || ""),
-        accelerator: String(a.accelerator || "NONE"),
-        variant: String(a.variant || "DEFAULT"),
-        machineShape: String(a.machine_shape || "")
-      }));
     }
 
     if (this.bridgeUrl) {
       try {
-        const res = await this.requestRemote(8189, "/status", { timeoutMs: 6000 });
+        const res = await this.requestRemote(8189, "/status", { timeoutMs: 12_000 });
         if (res.ok) {
           const d = (await res.json()) as Record<string, any>;
+          if (d.assets && typeof d.assets === "object") {
+            this.lastRemoteAssetsCache = {
+              ts: Date.now(),
+              endpoint: this.activeEndpoint,
+              assets: d.assets
+            };
+          }
+          const isDriveMounted = Boolean(d.assets?.drive_mounted);
+          if (isDriveMounted) {
+            this.mountError = "";
+            this.pendingDriveAuthUrl = null;
+          }
           const tj = d.train_job
             ? ({
                 active: Boolean(d.train_job.active),
@@ -679,18 +863,29 @@ export class ColabManager {
               } satisfies TrainJobTelemetry)
             : null;
 
+          const ij = d.infer_job
+            ? ({
+                active: Boolean(d.infer_job.active),
+                promptId: String(d.infer_job.prompt_id || ""),
+                node: d.infer_job.node !== null && d.infer_job.node !== undefined ? String(d.infer_job.node) : null,
+                step: Number(d.infer_job.step || 0),
+                maxSteps: Number(d.infer_job.max_steps || 0),
+                updatedAt: Number(d.infer_job.updated_at || 0)
+              } satisfies InferJobTelemetry)
+            : null;
+
           return {
-            loggedIn: true,
+            loggedIn,
             pendingDriveAuthUrl: this.pendingDriveAuthUrl,
-            driveMounted: Boolean(d.assets?.drive_mounted),
+            driveMounted: isDriveMounted,
             connected: true,
             endpoint: this.activeEndpoint,
             accelerator: d.gpu?.name || this.activeAccelerator || "GPU",
             bridgeUrl: this.bridgeUrl,
             mode: d.mode || "idle",
-            statusMessage: this.pendingDriveAuthUrl
-              ? "等待浏览器点击「允许」挂载 Google Drive 云盘..."
-              : String(d.status_message || "在线"),
+            statusMessage: this.mountError || (this.pendingDriveAuthUrl
+              ? "请在浏览器允许访问后点击「已授权，继续挂载」"
+              : this.driveMountProc && !isDriveMounted ? "正在挂载 Google Drive…" : String(d.status_message || "在线")),
             lastError: d.last_error ? String(d.last_error) : null,
             ccu,
             gpu: d.gpu
@@ -711,6 +906,7 @@ export class ColabManager {
               : undefined,
             assignments,
             trainJob: tj,
+            inferJob: ij,
             recentLogs: Array.isArray(d.recent_logs) ? d.recent_logs : []
           };
         }
@@ -731,7 +927,7 @@ export class ColabManager {
       accelerator: this.activeAccelerator,
       bridgeUrl: this.bridgeUrl,
       mode: "disconnected",
-      statusMessage: this.lastTakeoverHint?.message
+      statusMessage: this.accountNotice || (this.lastTakeoverHint?.message
         ? this.lastTakeoverHint.message
         : !loggedIn && this.pendingAuthUrl
           ? "正在等待浏览器完成 Google OAuth 授权回调..."
@@ -739,7 +935,7 @@ export class ColabManager {
             ? `检测到 ${assignments.length} 个云端活跃运行时，可一键接管`
             : loggedIn
               ? "Google Colab 已登录，当前未连接 GPU"
-              : "尚未登录 Google Colab（点击登录自动跳转浏览器完成 PKCE 授权）",
+              : "尚未登录 Google Colab（点击登录自动跳转浏览器完成 PKCE 授权）"),
       lastError: null,
       needWebTakeover: this.lastTakeoverHint?.needWebTakeover,
       colabUrl: this.lastTakeoverHint?.colabUrl,

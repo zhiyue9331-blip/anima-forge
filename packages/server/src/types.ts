@@ -23,6 +23,12 @@ export type WorkspaceTab = "create" | "train" | "edit" | "gallery" | "settings";
 /** CircleStone Labs Anima 2B 原生内容分级标签 */
 export type AnimaRating = "safe" | "sensitive" | "nsfw" | "explicit";
 
+/** 改图工作台核心模式：常规涂抹重绘 / 局部放大零损精修 (Detailer) / 多模态自然语言语义改图 */
+export type EditMode = "inpaint" | "detailer" | "semantic";
+
+/** 局部放大精修 (Detailer) 目标部位预设 */
+export type DetailerTarget = "eyes" | "hands" | "custom";
+
 export interface LoraMount {
   name: string;
   strengthModel: number;
@@ -35,7 +41,7 @@ export interface GalleryItem {
   parentId: string | null;
   createdAt: string;
   provider: ProviderId;
-  mode: "txt2img" | "inpaint" | "semantic_edit" | "import";
+  mode: "txt2img" | "inpaint" | "detailer" | "semantic_edit" | "import";
   prompt: string;
   negativePrompt: string;
   editInstruction?: string;
@@ -82,6 +88,15 @@ export interface TrainJobTelemetry {
   autoUnassignAfterTrain: boolean;
 }
 
+export interface InferJobTelemetry {
+  active: boolean;
+  promptId: string;
+  node: string | null;
+  step: number;
+  maxSteps: number;
+  updatedAt: number;
+}
+
 export interface ColabRuntimeStatus {
   loggedIn: boolean;
   pendingAuthUrl?: string | null;
@@ -120,6 +135,7 @@ export interface ColabRuntimeStatus {
     machineShape: string;
   }>;
   trainJob: TrainJobTelemetry | null;
+  inferJob?: InferJobTelemetry | null;
   recentLogs: string[];
 }
 
@@ -148,4 +164,69 @@ export interface SecretStore {
 export interface PublicSettingsView extends AppSettings {
   hasGeminiApiKey: boolean;
   hasOpenaiApiKey: boolean;
+}
+
+/** 模型写入工作台「创作页」的提示词与采样草稿 */
+export interface WorkbenchCreateDraft {
+  provider?: ProviderId;
+  baseModel?: string;
+  prompt?: string;
+  negativePrompt?: string;
+  loras?: LoraMount[];
+  width?: number;
+  height?: number;
+  steps?: number;
+  cfg?: number;
+  sampler?: string;
+  seed?: number;
+  rating?: AnimaRating;
+  directDownload?: boolean;
+  skipGallery?: boolean;
+  expandAdvanced?: boolean;
+}
+
+/** 模型写入工作台「改图页」的参数草稿 */
+export interface WorkbenchEditDraft {
+  sourceGalleryId?: string;
+  editMode?: EditMode;
+  detailerTarget?: DetailerTarget;
+  provider?: ProviderId;
+  prompt?: string;
+  negativePrompt?: string;
+  denoise?: number;
+  steps?: number;
+  cfg?: number;
+  cropFactor?: number;
+  guideSize?: number;
+  maskDilation?: number;
+  blendFeather?: number;
+  mergeRegions?: boolean;
+}
+
+/** 模型写入工作台「炼丹页」的参数草稿 */
+export interface WorkbenchTrainDraft {
+  projectName?: string;
+  triggerWord?: string;
+  customDir?: string;
+  numRepeats?: number;
+  maxTrainEpochs?: number;
+  saveEveryNEpochs?: number;
+  networkDim?: number;
+  networkAlpha?: number;
+  optimizer?: "AdamW8bit" | "Prodigy" | "pytorch_optimizer.CAME";
+  learningRate?: string;
+  autoUnassignAfterTrain?: boolean;
+}
+
+/** 工作台跨会话持久化草稿状态（通过单调递增 revision 驱动前端幂等同步） */
+export interface WorkbenchDraft {
+  revision: number;
+  updatedAt: string;
+  targetTab?: WorkspaceTab;
+  /** 为 true 时在前端现有参数上增量覆盖；为 false 时先恢复默认参数再写入本草稿 */
+  merge: boolean;
+  note?: string;
+  create?: WorkbenchCreateDraft;
+  edit?: WorkbenchEditDraft;
+  train?: WorkbenchTrainDraft;
 }

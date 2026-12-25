@@ -1,21 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
   <defs>
-    <linearGradient id="afBg" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#4F46E5" />
-      <stop offset="55%" stop-color="#7C3AED" />
-      <stop offset="100%" stop-color="#EC4899" />
-    </linearGradient>
-    <linearGradient id="afMetal" x1="64" y1="90" x2="192" y2="190" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" />
-      <stop offset="100%" stop-color="#E0E7FF" />
+    <linearGradient id="afStudioBg" x1="26" y1="26" x2="230" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1D24" />
+      <stop offset="100%" stop-color="#0F1116" />
     </linearGradient>
   </defs>
-  <!-- 预留 ~10% 安全透明边距 -->
-  <rect x="26" y="26" width="204" height="204" rx="46" fill="url(#afBg)" />
-  <!-- 星芒火花 (象征 AI 灵感与炼丹出炉) -->
-  <path d="M128 52L135 74L157 81L135 88L128 110L121 88L99 81L121 74L128 52Z" fill="#FEF08A" />
-  <circle cx="176" cy="70" r="5" fill="#FDE047" />
-  <circle cx="82" cy="68" r="4" fill="#FBCFE8" />
-  <!-- 锻造铁砧主体 (象征 Anima Forge) -->
-  <path d="M64 122H176C189 122 198 130 202 138C190 144 176 146 162 146H152L160 176H178V192H78V176H96L104 146H86C74 146 64 137 64 122Z" fill="url(#afMetal)" />
+  <rect x="26" y="26" width="204" height="204" rx="44" fill="url(#afStudioBg)" stroke="#7DADCF" stroke-opacity="0.32" stroke-width="4" />
+  <rect x="64" y="64" width="128" height="128" rx="20" stroke="#7DADCF" stroke-width="9" />
+  <path d="M84 166L114 110L138 148L154 126L174 166" stroke="#E7EBF2" stroke-width="9" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="96" cy="98" r="10" fill="#7DADCF" />
 </svg>

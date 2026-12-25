@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from typing import Any, Dict, Optional
 
 import requests
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -88,13 +89,14 @@ def _load_non_interactive_credentials() -> Optional[Credentials]:
         if token_json:
             creds = Credentials.from_authorized_user_info(json.loads(token_json))
     except Exception:
-        creds = None
+        if not os.path.exists(LEGACY_TOKEN_PATH):
+            raise RuntimeError("暂时无法读取系统凭据库，请重试") from None
 
     if not creds and os.path.exists(LEGACY_TOKEN_PATH):
         try:
             creds = Credentials.from_authorized_user_file(LEGACY_TOKEN_PATH)
         except Exception:
-            creds = None
+            raise RuntimeError("无法读取本地授权记录，请检查凭据存储") from None
 
     if not creds:
         return None
@@ -104,8 +106,10 @@ def _load_non_interactive_credentials() -> Optional[Credentials]:
             try:
                 creds.refresh(Request())
                 _save_token_to_keyring(creds.to_json())
-            except Exception:
-                return None
+            except Exception as exc:
+                if isinstance(exc, RefreshError) and "invalid_grant" in str(exc):
+                    return None
+                raise RuntimeError("Google 凭证刷新或保存失败，请稍后重试") from None
         else:
             return None
 
@@ -145,19 +149,23 @@ def _extract_proxy_info(obj: Any) -> tuple[str, str, Optional[str]]:
 
 def cmd_status(_args: argparse.Namespace) -> None:
     """非阻塞检查 OAuth 登录状态、算力额度 (CCU) 及当前活跃的 Colab 运行时列表。"""
-    client = _get_non_interactive_client()
+    try:
+        client = _get_non_interactive_client()
+    except Exception:
+        emit_json({"ok": False, "reason": "credential_check_failed"})
+        return
     if client is None:
         emit_json({"ok": True, "logged_in": False, "assignments": []})
         return
 
     try:
         api_ok, tun_ok = client.check_api_access()
-    except Exception as exc:
-        emit_json({"ok": True, "logged_in": False, "reason": str(exc), "assignments": []})
-        return
+    except Exception:
+        api_ok = tun_ok = False
 
     if not (api_ok or tun_ok):
-        emit_json({"ok": True, "logged_in": False, "assignments": []})
+        # OAuth 凭证已加载。实例查询失败不能证明用户退出了登录。
+        emit_json({"ok": True, "logged_in": True, "api_unavailable": True})
         return
 
     ccu_data: Dict[str, Any] = {}
@@ -471,6 +479,7 @@ def cmd_mount_drive(args: argparse.Namespace) -> None:
     在远端 Colab 内核中无头传播 Google Drive OAuth 凭据并挂载 /content/drive。
     若该账号首次挂载需要浏览器授权 DriveFS，会自动弹出授权页并轮询等待授权完成后自动闭环挂载。
     """
+    failure = ""
     try:
         client = _require_client()
         creds = _load_non_interactive_credentials()
@@ -478,8 +487,13 @@ def cmd_mount_drive(args: argparse.Namespace) -> None:
         authed_http = AuthorizedSession(creds)
 
         sess = _refresh_endpoint_session(args.endpoint)
-        runtime = ColabRuntime(sess.url, sess.token, session_name=sess.name, history=colab_state.history)
-        auth_prompt_url: Dict[str, str] = {}
+        # 使用独立 session_name 隔离挂载内核会话，绝不阻塞 serve-bridge 上的状态轮询与 ComfyUI 转发
+        runtime = ColabRuntime(sess.url, sess.token, session_name="anima_forge_mount", history=colab_state.history)
+        confirmed = threading.Event()
+
+        def wait_for_confirmation():
+            if os.read(sys.stdin.fileno(), 64).strip() == b"confirmed":
+                confirmed.set()
 
         def _parse_prop(resp: Any) -> Dict[str, Any]:
             txt = getattr(resp, "text", "") or ""
@@ -501,15 +515,13 @@ def cmd_mount_drive(args: argparse.Namespace) -> None:
                 prop_url,
                 params=params_dict,
                 headers={"x-goog-colab-token": xsrf_tok},
-                files={"file_id": (None, "empty.ipynb")},
+                files={"file_id": (None, "empty.ipynb")}, timeout=20,
             )
+            if r_post.status_code != 200:
+                raise RuntimeError(f"Drive 授权请求失败 (HTTP {r_post.status_code})")
             return _parse_prop(r_post)
 
-        def drivefs_hook(deserialize_msg: Dict[str, Any], wsclient: Any) -> bool:
-            content = deserialize_msg.get("content", {})
-            if content.get("request", {}).get("authType") != "dfs_ephemeral":
-                return False
-            msg_id = deserialize_msg.get("metadata", {}).get("colab_msg_id")
+        def propagate():
             prop_url = f"{client.colab_domain}/tun/m/credentials-propagation/{sess.endpoint}"
             base_params = {
                 "authuser": "0",
@@ -520,30 +532,37 @@ def cmd_mount_drive(args: argparse.Namespace) -> None:
                 "record": "false",
             }
 
-            # 注意：只执行一次 GET 获取固定 xsrf token！因为 unauthorized_redirect_uri 的 state 绑定了该 token，轮询时绝不能重新 GET 新 token
-            r_get = authed_http.request("GET", prop_url, params=base_params)
-            d_get = _parse_prop(r_get)
-            tok = d_get.get("token") if get_status_code(r_get) == 200 else None
+            r_get = authed_http.request("GET", prop_url, params=base_params, timeout=15)
+            tok = _parse_prop(r_get).get("token")
+            if not tok:
+                raise RuntimeError(f"无法启动 Drive 授权 (HTTP {r_get.status_code})")
+            preview = _post_propagation(prop_url, base_params, tok)
+            if not preview.get("success"):
+                uri = preview.get("unauthorized_redirect_uri")
+                if not uri:
+                    raise RuntimeError("Drive 授权预检失败，请重新挂载")
+                emit_json({"event": "drive_auth_url", "ok": True, "auth_url": uri})
+                threading.Thread(target=wait_for_confirmation, daemon=True).start()
+                # 网页确认后直接正式提交，避免预检持续返回授权页。
+                confirmed.wait(45)
+            result = _post_propagation(prop_url, dict(base_params, dryrun="false"), tok)
+            if result.get("unauthorized_redirect_uri") or result.get("success") is False or result.get("error"):
+                raise RuntimeError("Google 未确认 Drive 授权，请使用同一账号重新挂载")
+            emit_json({"event": "drive_mounting"})
 
-            if tok:
-                d_dry = _post_propagation(prop_url, base_params, tok)
-                if not d_dry.get("success"):
-                    uri = d_dry.get("unauthorized_redirect_uri")
-                    if uri:
-                        auth_prompt_url["url"] = uri
-                        # 第一时间输出事件让 Node 宿主打开浏览器并在工作台展示链接，不阻塞 UI
-                        emit_json({"event": "drive_auth_url", "ok": True, "auth_url": uri})
-                        poll_deadline = time.time() + 180.0
-                        while time.time() < poll_deadline:
-                            time.sleep(2.5)
-                            d_dry = _post_propagation(prop_url, base_params, tok)
-                            if d_dry.get("success"):
-                                break
-
-                # 使用同一个已授权的 tok 执行正式凭据注入 (dryrun="false")
-                final_params = dict(base_params, dryrun="false")
-                _post_propagation(prop_url, final_params, tok)
-
+        def drivefs_hook(deserialize_msg: Dict[str, Any], wsclient: Any) -> bool:
+            nonlocal failure
+            content = deserialize_msg.get("content", {})
+            if content.get("request", {}).get("authType") != "dfs_ephemeral":
+                return False
+            msg_id = deserialize_msg.get("metadata", {}).get("colab_msg_id")
+            try:
+                propagate()
+            except RuntimeError as exc:
+                failure = str(exc)
+            except Exception:
+                failure = "Drive 授权请求异常，请检查网络后重新挂载"
+            # 即使授权失败也要解除内核等待。
             reply = wsclient.session.msg(
                 "input_reply",
                 {"value": {"type": "colab_reply", "colab_msg_id": msg_id}},
@@ -560,7 +579,7 @@ def cmd_mount_drive(args: argparse.Namespace) -> None:
                 "if not os.path.isdir('/content/drive/MyDrive'):\n"
                 "    from google.colab import drive\n"
                 "    drive.mount('/content/drive')\n"
-                "print('ANIMA_DRIVE_OK:', os.path.isdir('/content/drive/MyDrive'))\n"
+                "print('ANIMA_DRIVE_OK:', os.path.isdir('/content/drive/MyDrive') and os.access('/content/drive/MyDrive', os.R_OK))\n"
             )
             outputs = runtime.execute_code(code, allow_stdin=True, timeout=200)
             out_text = "".join(o.get("text", "") for o in outputs)
@@ -569,21 +588,22 @@ def cmd_mount_drive(args: argparse.Namespace) -> None:
                 {
                     "ok": mounted,
                     "mounted": mounted,
-                    "auth_url": auth_prompt_url.get("url"),
-                    "output": out_text[-800:],
+                    "error": "" if mounted else failure or "云端 MyDrive 仍不可读，请重新挂载",
                 }
             )
         finally:
             runtime.stop()
     except Exception as exc:
-        emit_json({"ok": False, "mounted": False, "error": str(exc)}, exit_code=1)
+        emit_json({"ok": False, "mounted": False, "error": failure or "云端挂载会话失败，请重试"}, exit_code=1)
 
 
 def cmd_upload_file(args: argparse.Namespace) -> None:
     """
-    通过 Jupyter Contents API 分块直传本地文件（如本机云盘同步目录中的 87MB LoRA 或数据集 zip）至远端实例。
-    无需二次 Google Drive 网页授权，每块 4MB 稳定穿透防 413。
+    通过 Jupyter Contents API 6 路并发 512KB 分片高速直传本地文件（如本机云盘目录中的 87MB LoRA）至远端实例，
+    并在远端原子合并与字节级校验，无需二次 Google Drive 网页授权且彻底杜绝大块写超时。
     """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     try:
         local_p = args.local_path
         if not os.path.isfile(local_p):
@@ -592,38 +612,105 @@ def cmd_upload_file(args: argparse.Namespace) -> None:
 
         sess = _refresh_endpoint_session(args.endpoint)
         contents = ContentsClient(sess)
-        rel_remote = args.remote_path.replace("\\", "/").lstrip("/")
-        fname = rel_remote.split("/")[-1]
+        root_items = [x.get("name") for x in (contents.list_dir("").get("content") or [])]
+        has_content_dir = "content" in root_items
 
-        chunk_size = 4 * 1024 * 1024
+        clean_remote = args.remote_path.replace("\\", "/").lstrip("/")
+        if clean_remote.startswith("content/"):
+            abs_remote = "/" + clean_remote
+            prefix = "content/" if has_content_dir else ""
+        else:
+            abs_remote = "/content/" + clean_remote
+            prefix = "content/" if has_content_dir else ""
+
         file_size = os.path.getsize(local_p)
-        sent = 0
-        chunk_idx = 1
+        part_tag = f"_af_parts_{uuid.uuid4().hex[:8]}"
+        remote_parts_dir = f"/content/{part_tag}"
 
+        def _exec_helper(py_code: str) -> str:
+            rt = ColabRuntime(sess.url, sess.token, session_name="anima_forge_uploader")
+            try:
+                outs = rt.execute_code(py_code, timeout=45)
+                return "".join(o.get("text", "") for o in outs)
+            finally:
+                try:
+                    rt.stop()
+                except Exception:
+                    pass
+
+        chk_out = _exec_helper(
+            f"import os; p={abs_remote!r}; "
+            f"os.makedirs(os.path.dirname(p), exist_ok=True); "
+            f"os.makedirs({remote_parts_dir!r}, exist_ok=True); "
+            f"print('EXISTING_SZ=' + str(os.path.getsize(p) if os.path.isfile(p) else -1))"
+        )
+        if f"EXISTING_SZ={file_size}" in chk_out:
+            _exec_helper(f"import shutil; shutil.rmtree({remote_parts_dir!r}, ignore_errors=True)")
+            emit_json({"ok": True, "remote_path": abs_remote, "size_mb": round(file_size / 1048576, 2), "cached": True})
+            return
+
+        chunk_size = 512 * 1024
+        chunks = []
         with open(local_p, "rb") as f:
+            idx = 0
             while True:
-                data = f.read(chunk_size)
-                if not data:
+                buf = f.read(chunk_size)
+                if not buf:
                     break
-                sent += len(data)
-                is_last = sent >= file_size
-                # Jupyter LargeFileManager 协议: 单块文件无需 chunk 字段; 多块文件首块 chunk=1, 中间递增, 末块 chunk=-1
-                payload: Dict[str, Any] = {
-                    "name": fname,
-                    "path": rel_remote,
-                    "type": "file",
-                    "format": "base64",
-                    "content": base64.b64encode(data).decode("ascii"),
-                }
-                if file_size > chunk_size:
-                    payload["chunk"] = -1 if is_last and chunk_idx > 1 else chunk_idx
-                contents._request("PUT", rel_remote, json_data=payload)
-                chunk_idx += 1
+                chunks.append((idx, buf))
+                idx += 1
+
+        base_url = sess.url.rstrip("/")
+        tok = sess.token
+
+        def _put_part(part_idx: int, raw_bytes: bytes) -> None:
+            pname = f"part_{part_idx:04d}.bin"
+            rel_p = f"{prefix}{part_tag}/{pname}"
+            url = f"{base_url}/api/contents/{rel_p}"
+            params = {"authuser": "0", "colab-runtime-proxy-token": tok}
+            payload = {
+                "name": pname,
+                "path": rel_p,
+                "type": "file",
+                "format": "base64",
+                "content": base64.b64encode(raw_bytes).decode("ascii"),
+            }
+            for attempt in range(4):
+                try:
+                    r = requests.put(url, params=params, json=payload, timeout=(10, 30))
+                    r.raise_for_status()
+                    return
+                except Exception as exc:
+                    if attempt == 3:
+                        raise RuntimeError(f"分片 {part_idx} 上传失败: {exc}") from exc
+                    time.sleep(0.8 * (attempt + 1))
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(_put_part, i, b) for i, b in chunks]
+            for fut in as_completed(futs):
+                fut.result()
+
+        merge_out = _exec_helper(
+            "import glob, os, shutil\n"
+            f"dst = {abs_remote!r}\n"
+            f"pdir = {remote_parts_dir!r}\n"
+            "parts = sorted(glob.glob(os.path.join(pdir, 'part_*.bin')))\n"
+            "tmp_dst = dst + '.tmp'\n"
+            "with open(tmp_dst, 'wb') as out_f:\n"
+            "    for p in parts:\n"
+            "        with open(p, 'rb') as in_f:\n"
+            "            shutil.copyfileobj(in_f, out_f)\n"
+            "os.replace(tmp_dst, dst)\n"
+            "shutil.rmtree(pdir, ignore_errors=True)\n"
+            "print('MERGED_SZ=' + str(os.path.getsize(dst)))\n"
+        )
+        if f"MERGED_SZ={file_size}" not in merge_out:
+            raise RuntimeError(f"远端合并大小校验未通过: {merge_out}")
 
         emit_json(
             {
                 "ok": True,
-                "remote_path": "/" + rel_remote,
+                "remote_path": abs_remote,
                 "size_mb": round(file_size / (1024 * 1024), 2),
             }
         )
@@ -764,12 +851,13 @@ def cmd_serve_bridge(args: argparse.Namespace) -> None:
             "    print('ANIMA_WS_RESP:' + json.dumps({'status': 502, 'ct': 'application/json', 'b64': base64.b64encode(_err).decode('ascii')}))\n"
         )
 
+        exec_timeout = 25 if sub_path.startswith("/status") else 120
         last_err: Optional[Exception] = None
         for attempt in range(2):
             with ws_lock:
                 try:
                     rt = _get_or_create_rt(force_reconnect=(attempt > 0))
-                    outs = rt.execute_code(code, timeout=135)
+                    outs = rt.execute_code(code, timeout=exec_timeout)
                     full_txt = "".join(o.get("text", "") for o in outs)
                     for line in full_txt.splitlines():
                         if line.startswith("ANIMA_WS_RESP:"):
@@ -780,6 +868,43 @@ def cmd_serve_bridge(args: argparse.Namespace) -> None:
                     last_err = exc
                     _close_rt()
         raise RuntimeError(f"HTTP-over-WS 转发失败: {last_err}")
+
+    def try_fast_contents_image_fetch(sub_path: str) -> Optional[tuple[int, str, bytes]]:
+        """对 ComfyUI :8188/view 高清大图拉取优先走 HTTP Contents API 直拉，彻底规避 >1MB WebSocket 帧瓶颈。"""
+        try:
+            parsed = urllib.parse.urlparse(sub_path)
+            if parsed.path != "/view":
+                return None
+            qs = urllib.parse.parse_qs(parsed.query)
+            fname = os.path.basename((qs.get("filename") or [""])[0])
+            if not fname:
+                return None
+            subfolder = (qs.get("subfolder") or [""])[0].strip("/\\")
+            folder_type = (qs.get("type") or ["output"])[0]
+            if folder_type not in ("output", "temp", "input"):
+                return None
+
+            cur_sess = SessionState(
+                name=SESSION_ALIAS,
+                token=state_holder["token"],
+                url=state_holder["url"],
+                endpoint=state_holder["endpoint"],
+            )
+            cc = ContentsClient(cur_sess)
+            rel_parts = ["content", "ComfyUI", folder_type]
+            if subfolder:
+                rel_parts.append(subfolder)
+            rel_parts.append(fname)
+            rel_path = "/".join(rel_parts)
+            data = cc._request("GET", rel_path, params={"content": "1"})
+            if data.get("format") == "base64" and data.get("content"):
+                raw_bytes = base64.b64decode(data["content"])
+                ext = os.path.splitext(fname)[1].lower()
+                mime = "image/webp" if ext == ".webp" else ("image/jpeg" if ext in (".jpg", ".jpeg") else "image/png")
+                return 200, mime, raw_bytes
+        except Exception:
+            return None
+        return None
 
     class BridgeHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -812,6 +937,17 @@ def cmd_serve_bridge(args: argparse.Namespace) -> None:
                 self.send_error(413, "Payload > 16MB; use Google Drive sync for large weights/datasets")
                 return
             body = self.rfile.read(length) if length > 0 else b""
+
+            if method == "GET" and remote_port == 8188 and sub_path.startswith("/view?"):
+                fast_hit = try_fast_contents_image_fetch(sub_path)
+                if fast_hit is not None:
+                    status_code, content_type, resp_bytes = fast_hit
+                    self.send_response(status_code)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(resp_bytes)))
+                    self.end_headers()
+                    self.wfile.write(resp_bytes)
+                    return
 
             try:
                 status_code, content_type, resp_bytes = forward_via_persistent_ws(

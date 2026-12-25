@@ -12,14 +12,18 @@ description: >-
 
 ## 1. 核心工具路由
 
-- **打开可视化工作台**：调用 `open_anima_forge`（支持 `tab: "create" | "train" | "edit" | "gallery" | "settings"`）。
+- **打开可视化工作台**：调用 `open_anima_forge`（支持 `tab: "create" | "train" | "edit" | "gallery" | "settings"`，也可同时携带 `prompt`、`baseModel`、`loras`、`aspectRatio` 等参数一键打开并预填表单）。
+- **启动或打开独立浏览器全屏 WebUI**：调用 `anima_open_webui`（在本地 `127.0.0.1:7860` 启动或复用独立 WebUI 并在系统默认浏览器打开，与 MCP 插件实时共享画廊、Colab 连接及工作台草稿，同时提供 `POST /api/workbench` 外部 REST 写入端点）。
+- **将提示词与参数写入工作台（不直接启动生图）**：调用 `anima_set_workbench`（支持写入正向/负面提示词、底模、LoRA 权重数组、画面比例/精确宽高、步数、CFG、采样器、随机种子、内容分级与直通模式，以及 `edit` 改图配置与 `train` 炼丹配置；已打开的侧边栏面板和独立浏览器 WebUI 均会实时自动填入，方便用户审阅微调后手动滑动开始创作）。
 - **查看 Colab 与云盘可复用权重**：调用 `anima_colab_status`（即使未开 Colab 卡，若本机挂载了 Google Drive 桌面版，也会立即列出云盘中现成可复用的 Anima 底模与 LoRA）。
 - **连接 / 切换 / 释放 Colab GPU**：调用 `anima_colab_control`：
   - `action: "connect"`（无头申请 `T4 / L4 / A100`，若返回 503 风控提示用户网页连接 GPU 后执行 `action: "adopt"` 一键接管）；
   - `action: "switch_inference"`（炼完丹后在同一张卡停止训练器、装载最新 `comfyui_format` LoRA 并拉起无头 ComfyUI 现场试丹）；
   - `action: "unassign"`（主动释放 GPU 停止消耗 CU）。
 - **Anima 2B / BYOK 云端生图**：调用 `anima_generate_image`（支持 `rating: "safe" | "sensitive" | "nsfw" | "explicit"`、`directDownload: true` 跳过云盘且阅后即焚远端缓存直存本机 `Downloads`，以及 `skipGallery: true` 无痕不入画廊）。
-- **局部涂抹重绘 / 语义改图**：调用 `anima_edit_image`，或调用内置 `image-generator` (Nano Banana) 后通过 `anima_import_to_gallery(parentId=...)` 归档进父子版本树。
+- **局部放大零损精修 / 涂抹重绘 / 语义改图**：
+  - **修眼 / 修手 / 局部细节 (`editMode: "detailer"`)**：调用 `anima_set_workbench(tab="edit", edit={ editMode: "detailer", detailerTarget: "eyes" | "hands" | "custom", ... })` 预填改图画板供用户 `2×` 放大涂抹遮罩，或传入 `maskDataUrl` 调用 `anima_edit_image(editMode="detailer")`。引擎自动按遮罩包围盒扩边裁出上下文、放大至 `832` 超分重绘并以连续羽化权重像素级无损贴回（蒙版外 RGBA 误差恒为 `0`，杜绝全图 VAE 偏色；修手时切记剥离提示词中的五官/发型/头饰词，左右分立双手保持 `mergeRegions: false` 以逐只独立放大精修）。
+  - **常规重绘 / 大结构语义改图**：调用 `anima_edit_image(editMode="inpaint" | "semantic")`，或针对大跨度错误肢体先调用内置 `image-generator` (Nano Banana) 修正大骨骼并 `anima_import_to_gallery(parentId=...)` 挂入版本树，再用 `detailer` 挂载角色 LoRA 统一回 Anima 笔触。
 
 ## 2. CircleStone Labs Anima 2B 提示词与采样黄金法则
 

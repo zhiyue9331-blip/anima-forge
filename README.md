@@ -4,6 +4,8 @@
 
 ## ✨ 核心特性
 
+实测工作流见 [用 FaceDetailer 局部重绘眼睛](docs/FACEDETAILER-EYES.md)。
+
 - **零本地 GPU / 零 GB 级模型占用**：本机仅运行极轻量的 Node.js MCP Server 与单文件 React 面板（总打包体积 < 1 MB），推理与炼丹全部运行在云端 Google Colab GPU（T4 / L4 / A100）或云端多模态绘图 API。
 - **云端硬盘已有权重 100% 零下载复用**：
   - 默认自动双目录扫描 `MyDrive/Anima-Forge` 与 `MyDrive/Anima_LoRA_蓝海晴`（可在设置页自由扩展）；
@@ -21,16 +23,29 @@
 - `plugin-bundle/` — Antigravity 标准插件包（含 `plugin.json`、`mcp_config.json`、`workers/colab_bridge.py`、`workers/remote_daemon.py`、`workflows/`、`skills/`、`rules/`）
 - `scripts/install-plugin.mjs` — 一键部署插件至 `~/.gemini/config/plugins/anima-forge`
 
-## 🚀 构建与安装
+## 🚀 构建、安装与独立 WebUI 启动
 
 ```powershell
 # 1. 安装依赖
 npm install
 
-# 2. 类型检查并构建单文件 UI + MCP Server
+# 2. 类型检查并构建单文件 UI + MCP/WebUI 双模服务
 npm run typecheck
 npm run build
 
 # 3. 部署至本机 Antigravity 插件目录
 npm run install:plugin
+
+# 4. (可选) 作为独立本地浏览器 WebUI 全屏启动 (默认 http://127.0.0.1:7860，也可直接双击 start-webui.cmd)
+npm run webui
 ```
+
+### 🔌 外部模型 / 脚本向工作台写入提示词与参数
+
+MCP 插件面板与独立浏览器 WebUI **共享同一份持久化草稿与画廊**，支持两种方式实时填入表单（SSE 0ms 实时推送 + 轮询双保障）：
+
+- **MCP 工具调用**：调用 `anima_set_workbench`（支持 `prompt`、`negativePrompt`、`baseModel`、`loras`、`aspectRatio`、`steps`、`cfg`、`sampler`、`seed`、`edit`、`train` 等增量合并或重置覆盖）。
+- **本地 REST 接口（WebUI 运行时）**：
+  ```powershell
+  Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:7860/api/workbench" -ContentType "application/json; charset=utf-8" -Body '{"prompt":"masterpiece, best quality, score_7, safe, lanhaiqing, 1girl, solo, starry night beach","aspectRatio":"2:3","steps":34}'
+  ```
