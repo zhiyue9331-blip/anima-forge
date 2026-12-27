@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   IconBranch,
   IconCloud,
@@ -7,7 +7,8 @@ import {
   IconFolder,
   IconRefresh,
   IconStar,
-  IconTrash
+  IconTrash,
+  IconUpload
 } from "../components/Icons";
 import type { GalleryItem } from "../types";
 
@@ -15,6 +16,7 @@ interface Props {
   gallery: GalleryItem[];
   thumbMap: Record<string, string>;
   busy: boolean;
+  onUploadLocalFiles: (files: FileList | File[]) => Promise<GalleryItem | null>;
   onFetchDetail: (
     id: string
   ) => Promise<{ item: GalleryItem; dataUrl: string; lineage: { ancestors: GalleryItem[]; children: GalleryItem[] } } | null>;
@@ -31,6 +33,7 @@ export const GalleryTab: React.FC<Props> = ({
   gallery,
   thumbMap,
   busy,
+  onUploadLocalFiles,
   onFetchDetail,
   onGalleryAction,
   onReuseParams,
@@ -40,6 +43,8 @@ export const GalleryTab: React.FC<Props> = ({
   const [onlyFav, setOnlyFav] = useState(false);
   const [selectedId, setSelectedId] = useState<string>(gallery[0]?.id || "");
   const [localThumbs, setLocalThumbs] = useState<Record<string, string>>(thumbMap);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [detail, setDetail] = useState<{
     item: GalleryItem;
     dataUrl: string;
@@ -93,7 +98,46 @@ export const GalleryTab: React.FC<Props> = ({
   }, [visibleList.map((x) => x.id).join(",")]);
 
   return (
-    <div className="af-pane-split">
+    <div
+      className="af-pane-split"
+      style={
+        isDraggingFile
+          ? { outline: "2px dashed var(--af-accent)", outlineOffset: -6 }
+          : undefined
+      }
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes("Files")) {
+          e.preventDefault();
+          if (!isDraggingFile) setIsDraggingFile(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDraggingFile(false);
+      }}
+      onDrop={async (e) => {
+        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          setIsDraggingFile(false);
+          const item = await onUploadLocalFiles(e.dataTransfer.files);
+          if (item) setSelectedId(item.id);
+        }
+      }}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        multiple
+        style={{ display: "none" }}
+        onChange={async (e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            const files = e.target.files;
+            const item = await onUploadLocalFiles(files);
+            if (item) setSelectedId(item.id);
+            e.target.value = "";
+          }
+        }}
+      />
       <div className="af-pane-col">
         <div className="af-pane-title">
           <span>作品画廊 ({visibleList.length})</span>
@@ -107,6 +151,16 @@ export const GalleryTab: React.FC<Props> = ({
               />
               <span>仅看收藏</span>
             </label>
+            <button
+              type="button"
+              className="af-btn sm"
+              disabled={busy}
+              onClick={() => fileInputRef.current?.click()}
+              title="从本机上传 PNG / JPG / WebP 图片归档至画廊（支持多选与直接拖拽文件进入画廊）"
+            >
+              <IconUpload size={13} />
+              <span>上传本地图片</span>
+            </button>
             <button
               type="button"
               className="af-btn sm"

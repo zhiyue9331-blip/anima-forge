@@ -6,14 +6,18 @@ import {
   IconEdit,
   IconEraser,
   IconGallery,
+  IconPlus,
   IconSparkle,
+  IconUpload,
   IconZoomIn,
   IconZoomOut
 } from "../components/Icons";
 import type {
   DetailerTarget,
+  DriveModelAsset,
   EditMode,
   GalleryItem,
+  LoraMount,
   ProviderId,
   WorkbenchDraft,
   WorkbenchEditDraft
@@ -185,6 +189,7 @@ function buildLocalTargetPrompt(source: GalleryItem, target: DetailerTarget): st
 
 interface Props {
   gallery: GalleryItem[];
+  availableLoras?: DriveModelAsset[];
   thumbMap: Record<string, string>;
   selectedSource: GalleryItem | null;
   initialSourceUrl?: string | null;
@@ -201,6 +206,7 @@ interface Props {
   canSendMessage: boolean;
   onTransitionComplete: () => void;
   onSelectSource: (item: GalleryItem) => void;
+  onUploadLocalFiles: (files: FileList | File[]) => Promise<GalleryItem | null>;
   onSyncDriveSamples: () => Promise<void>;
   onLoadImageDataUrl: (id: string) => Promise<string | null>;
   onSubmitEdit: (payload: Record<string, unknown>) => Promise<GalleryItem | null>;
@@ -209,6 +215,7 @@ interface Props {
 
 export const EditTab: React.FC<Props> = ({
   gallery,
+  availableLoras = [],
   thumbMap,
   selectedSource,
   initialSourceUrl,
@@ -220,6 +227,7 @@ export const EditTab: React.FC<Props> = ({
   canSendMessage,
   onTransitionComplete,
   onSelectSource,
+  onUploadLocalFiles,
   onSyncDriveSamples,
   onLoadImageDataUrl,
   onSubmitEdit,
@@ -283,8 +291,33 @@ export const EditTab: React.FC<Props> = ({
   const [resultItem, setResultItem] = useState<GalleryItem | null>(null);
   const [resultUrl, setResultUrl] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [editLoras, setEditLoras] = useState<LoraMount[]>(() => activeSource?.loras || []);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const appliedRevisionRef = useRef<number>(draftState?.revision || 0);
   const prevSourceIdRef = useRef<string | null>(activeSource?.id || null);
+
+  useEffect(() => {
+    const onPaste = (ev: ClipboardEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT")) return;
+      const items = ev.clipboardData?.items;
+      if (!items) return;
+      const imgFiles: File[] = [];
+      for (const it of Array.from(items)) {
+        if (it.type.startsWith("image/")) {
+          const f = it.getAsFile();
+          if (f) imgFiles.push(f);
+        }
+      }
+      if (imgFiles.length > 0) {
+        ev.preventDefault();
+        onUploadLocalFiles(imgFiles);
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [onUploadLocalFiles]);
 
   useEffect(() => {
     if (!sessionCacheRef) return;
@@ -389,6 +422,7 @@ export const EditTab: React.FC<Props> = ({
     prevSourceIdRef.current = activeSource.id;
 
     if (sourceChanged) {
+      setEditLoras(activeSource.loras || []);
       const pendingDraftPrompt =
         draftState?.edit?.prompt !== undefined &&
         (!draftState.edit.sourceGalleryId || draftState.edit.sourceGalleryId === activeSource.id)
@@ -605,7 +639,8 @@ export const EditTab: React.FC<Props> = ({
       editMode,
       prompt,
       maskDataUrl,
-      denoise
+      denoise,
+      ...(isCanvasMaskMode ? { loras: editLoras } : {})
     };
 
     if (editMode === "detailer") {
@@ -627,22 +662,80 @@ export const EditTab: React.FC<Props> = ({
     }
   };
 
-  // 没有预览作品时：提供清晰安静的选图入口
+  const hiddenFileInput = (
+    <input
+      ref={fileInputRef}
+      type="file"
+      accept="image/png,image/jpeg,image/webp"
+      style={{ display: "none" }}
+      onChange={(e) => {
+        if (e.target.files && e.target.files.length > 0) {
+          onUploadLocalFiles(e.target.files);
+          e.target.value = "";
+        }
+      }}
+    />
+  );
+
+  const handleDropEvents = {
+    onDragOver: (e: React.DragEvent<HTMLDivElement>) => {
+      if (e.dataTransfer?.types?.includes("Files")) {
+        e.preventDefault();
+        if (!isDraggingFile) setIsDraggingFile(true);
+      }
+    },
+    onDragLeave: (e: React.DragEvent<HTMLDivElement>) => {
+      if (e.currentTarget === e.target) {
+        setIsDraggingFile(false);
+      }
+    },
+    onDrop: (e: React.DragEvent<HTMLDivElement>) => {
+      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        e.preventDefault();
+        setIsDraggingFile(false);
+        onUploadLocalFiles(e.dataTransfer.files);
+      }
+    }
+  };
+
+  // 没有预览作品时：提供清晰安静的选图与本地上传入口
   if (!activeSource) {
     return (
-      <div className="af-edit-layout" style={{ alignItems: "center", justifyContent: "center", padding: 28 }}>
+      <div
+        className="af-edit-layout"
+        style={{
+          alignItems: "center",
+          justifyContent: "center",
+          padding: 28,
+          outline: isDraggingFile ? "2px dashed var(--af-accent)" : undefined,
+          outlineOffset: -10
+        }}
+        {...handleDropEvents}
+      >
+        {hiddenFileInput}
         <div style={{ maxWidth: 640, width: "100%", display: "flex", flexDirection: "column", gap: 16 }}>
-          <div style={{ textAlign: "center", display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
+          <div style={{ textAlign: "center", display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
             <IconGallery size={30} />
-            <div style={{ fontSize: 14, fontWeight: 600 }}>选择一张作品开始改图或精修</div>
+            <div style={{ fontSize: 14, fontWeight: 600 }}>上传本地图片或选择画廊作品开始改图</div>
             <div style={{ fontSize: 12, color: "var(--af-text-muted)" }}>
-              当前尚无激活的画布预览。您可以从下方画廊历史中选择原图，进行修眼、修手或局部语义改图。
+              支持上传本机 PNG / JPG / WebP（也支持直接拖拽文件到此处，或按 Ctrl/⌘+V 粘贴剪贴板图片；ComfyUI 生成的 PNG 将自动还原提示词与 LoRA 参数）。
             </div>
-            {gallery.length === 0 && (
-              <button type="button" className="af-btn primary" disabled={busy} onClick={onSyncDriveSamples}>
-                同步云盘历史作品
+            <div className="af-row" style={{ gap: 8, justifyContent: "center" }}>
+              <button
+                type="button"
+                className="af-btn primary"
+                disabled={busy}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <IconUpload size={14} />
+                <span>上传本地图片改图</span>
               </button>
-            )}
+              {gallery.length === 0 && (
+                <button type="button" className="af-btn" disabled={busy} onClick={onSyncDriveSamples}>
+                  同步云盘历史作品
+                </button>
+              )}
+            </div>
           </div>
 
           {gallery.length > 0 && (
@@ -732,7 +825,16 @@ export const EditTab: React.FC<Props> = ({
   );
 
   return (
-    <div className="af-edit-layout">
+    <div
+      className="af-edit-layout"
+      style={
+        isDraggingFile
+          ? { outline: "2px dashed var(--af-accent)", outlineOffset: -6 }
+          : undefined
+      }
+      {...handleDropEvents}
+    >
+      {hiddenFileInput}
       {isTransitioning && transitionSeed && flyRect && (
         <img
           src={transitionSeed.dataUrl}
@@ -769,6 +871,16 @@ export const EditTab: React.FC<Props> = ({
                 <span>{canvasZoom2x ? "1× 适屏" : "2× 精细涂抹"}</span>
               </button>
             )}
+            <button
+              type="button"
+              className="af-btn sm"
+              disabled={busy}
+              onClick={() => fileInputRef.current?.click()}
+              title="从本机选择任意 PNG/JPG/WebP 图片上传到画板改图（支持拖拽到画板或 Ctrl/⌘+V 粘贴）"
+            >
+              <IconUpload size={13} />
+              <span>上传本地图片</span>
+            </button>
             <button
               type="button"
               className="af-btn sm"
@@ -957,6 +1069,91 @@ export const EditTab: React.FC<Props> = ({
               <option value="gemini_api">Google Gemini Image API (BYOK)</option>
               <option value="openai_image">OpenAI GPT Image (BYOK)</option>
             </select>
+          </div>
+        )}
+
+        {isCanvasMaskMode && availableLoras.length > 0 && (
+          <div className="af-row" style={{ gap: 8, flexWrap: "wrap", fontSize: 12 }}>
+            <span style={{ color: "var(--af-text-muted)", fontSize: 11.5 }}>挂载角色 LoRA：</span>
+            {editLoras.map((slot, idx) => (
+              <div
+                key={`${slot.name}-${idx}`}
+                className="af-row"
+                style={{
+                  gap: 6,
+                  padding: "3px 8px",
+                  borderRadius: 6,
+                  background: "var(--af-bg-elevated)",
+                  border: "1px solid var(--af-border)"
+                }}
+              >
+                <select
+                  className="af-select"
+                  style={{ height: 24, fontSize: 11.5, padding: "0 6px" }}
+                  value={slot.name}
+                  onChange={(e) => {
+                    const next = [...editLoras];
+                    next[idx] = { ...slot, name: e.target.value };
+                    setEditLoras(next);
+                  }}
+                >
+                  {availableLoras.map((l) => (
+                    <option key={l.name} value={l.name}>
+                      {l.name.replace(/\.safetensors$/i, "")}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  min={0}
+                  max={1.5}
+                  step={0.05}
+                  value={slot.strengthModel}
+                  onChange={(e) => {
+                    const w = Math.max(0, Math.min(1.5, Number(e.target.value) || 0));
+                    const next = [...editLoras];
+                    next[idx] = { ...slot, strengthModel: w, strengthClip: w };
+                    setEditLoras(next);
+                  }}
+                  style={{
+                    width: 52,
+                    height: 24,
+                    fontSize: 11.5,
+                    background: "var(--af-bg-input)",
+                    color: "var(--af-text)",
+                    border: "1px solid var(--af-border)",
+                    borderRadius: 4,
+                    padding: "0 4px"
+                  }}
+                  title="LoRA 权重"
+                />
+                <button
+                  type="button"
+                  className="af-chip"
+                  style={{ padding: "2px 5px" }}
+                  onClick={() => setEditLoras(editLoras.filter((_, i) => i !== idx))}
+                  title="移除该 LoRA"
+                >
+                  <IconClose size={11} />
+                </button>
+              </div>
+            ))}
+            {editLoras.length < 3 && (
+              <button
+                type="button"
+                className="af-chip"
+                onClick={() => {
+                  const used = new Set(editLoras.map((l) => l.name));
+                  const cand = availableLoras.find((l) => !used.has(l.name))?.name || availableLoras[0]?.name;
+                  if (cand) {
+                    setEditLoras([...editLoras, { name: cand, strengthModel: 0.9, strengthClip: 0.9 }]);
+                  }
+                }}
+              >
+                <IconPlus size={11} />
+                <span>{editLoras.length === 0 ? "添加 LoRA" : "叠加 LoRA"}</span>
+              </button>
+            )}
           </div>
         )}
 

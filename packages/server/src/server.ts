@@ -412,6 +412,109 @@ async function extractLiveJobProgress(
   };
 }
 
+/**
+ * 从 ComfyUI 生成的 PNG tEXt ("prompt") 块中无损提取原始正向/负面提示词、底模、LoRA 权重与采样参数
+ */
+function extractComfyPngMetadata(buf: Buffer): {
+  prompt?: string;
+  negativePrompt?: string;
+  baseModel?: string;
+  loras?: LoraMount[];
+  steps?: number;
+  cfg?: number;
+  sampler?: string;
+  seed?: number;
+  rating?: AnimaRating;
+} {
+  if (buf.length < 24 || buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) {
+    return {};
+  }
+  try {
+    let offset = 8;
+    let promptJsonStr = "";
+    while (offset + 8 <= buf.length) {
+      const len = buf.readUInt32BE(offset);
+      const type = buf.toString("ascii", offset + 4, offset + 8);
+      const start = offset + 8;
+      const end = start + len;
+      if (end + 4 > buf.length) break;
+      if (type === "tEXt") {
+        const chunk = buf.subarray(start, end);
+        const nul = chunk.indexOf(0);
+        if (nul > 0) {
+          const key = chunk.toString("latin1", 0, nul);
+          if (key === "prompt") {
+            promptJsonStr = chunk.toString("utf-8", nul + 1);
+            break;
+          }
+        }
+      } else if (type === "IEND") {
+        break;
+      }
+      offset = end + 4;
+    }
+    if (!promptJsonStr) return {};
+    const graph = JSON.parse(promptJsonStr) as Record<
+      string,
+      { class_type?: string; inputs?: Record<string, any> }
+    >;
+    if (!graph || typeof graph !== "object") return {};
+
+    let baseModel: string | undefined;
+    const loras: LoraMount[] = [];
+    let prompt: string | undefined;
+    let negativePrompt: string | undefined;
+    let steps: number | undefined;
+    let cfg: number | undefined;
+    let sampler: string | undefined;
+    let seed: number | undefined;
+
+    for (const node of Object.values(graph)) {
+      if (!node || typeof node !== "object") continue;
+      const ct = String(node.class_type || "");
+      const inp = node.inputs || {};
+      if (ct === "UNETLoader" && typeof inp.unet_name === "string") {
+        baseModel = inp.unet_name;
+      } else if (ct === "LoraLoader" && typeof inp.lora_name === "string") {
+        loras.push({
+          name: inp.lora_name,
+          strengthModel: Number(inp.strength_model ?? 0.9),
+          strengthClip: Number(inp.strength_clip ?? inp.strength_model ?? 0.9)
+        });
+      } else if (ct === "KSampler") {
+        if (typeof inp.steps === "number") steps = inp.steps;
+        if (typeof inp.cfg === "number") cfg = inp.cfg;
+        if (typeof inp.sampler_name === "string") sampler = inp.sampler_name;
+        if (typeof inp.seed === "number") seed = inp.seed;
+        const posId = Array.isArray(inp.positive) ? String(inp.positive[0]) : "";
+        const negId = Array.isArray(inp.negative) ? String(inp.negative[0]) : "";
+        if (posId && typeof graph[posId]?.inputs?.text === "string") {
+          prompt = graph[posId].inputs!.text;
+        }
+        if (negId && typeof graph[negId]?.inputs?.text === "string") {
+          negativePrompt = graph[negId].inputs!.text;
+        }
+      }
+    }
+
+    const ratingMatch = (prompt || "").match(/\b(safe|sensitive|nsfw|explicit)\b/i);
+    const rating = ratingMatch ? (ratingMatch[1].toLowerCase() as AnimaRating) : undefined;
+    return {
+      prompt,
+      negativePrompt,
+      baseModel,
+      loras: loras.length > 0 ? loras : undefined,
+      steps,
+      cfg,
+      sampler,
+      seed,
+      rating
+    };
+  } catch {
+    return {};
+  }
+}
+
 // 启动时若画廊为空且本机挂载了云端硬盘，自动导入云盘现有的蓝海晴/Anima 历史样图方便立即预览与改图
 try {
   if (gallery.listAll().length === 0) {
@@ -1501,6 +1604,22 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       _meta: APP_ONLY_META
     },
     {
+      name: "app_upload_local_image",
+      description:
+        "从 WebUI 或面板本地上传图片（PNG/JPG/WebP DataURL）归档至画廊，自动还原 ComfyUI PNG 内嵌提示词与 LoRA 元数据，并可直接送入改图画板。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          dataUrl: { type: "string" },
+          fileName: { type: "string" },
+          prompt: { type: "string" },
+          parentId: { type: "string" }
+        },
+        required: ["dataUrl"]
+      },
+      _meta: APP_ONLY_META
+    },
+    {
       name: "app_save_settings",
       description: "保存云盘共享目录、Watchdog 超时与 BYOK API 密钥配置",
       inputSchema: {
@@ -1883,6 +2002,7 @@ async function executeToolCall(name: string, rawArgs?: Record<string, any>): Pro
         }
         const buf = fs.readFileSync(fp);
         const dims = inspectImageDimensions(buf);
+        const meta = extractComfyPngMetadata(buf);
         const rawExt = path.extname(fp).toLowerCase();
         const ext = (rawExt === ".webp" ? ".webp" : rawExt === ".jpg" || rawExt === ".jpeg" ? ".jpg" : ".png") as
           | ".png"
@@ -1892,13 +2012,22 @@ async function executeToolCall(name: string, rawArgs?: Record<string, any>): Pro
           imageBuffer: buf,
           ext,
           parentId: args.parentId || null,
-          provider: (args.provider as ProviderId) || "antigravity_native",
+          provider: (args.provider as ProviderId) || (meta.baseModel ? "colab_anima" : "antigravity_native"),
           mode: args.parentId ? "semantic_edit" : "import",
-          prompt: String(args.prompt),
+          prompt: String(args.prompt || meta.prompt || path.basename(fp)),
+          negativePrompt: meta.negativePrompt,
           editInstruction: args.parentId ? String(args.prompt) : undefined,
-          baseModel: args.provider === "antigravity_native" ? "nano-banana" : "imported",
+          baseModel:
+            meta.baseModel ||
+            (args.provider === "antigravity_native" ? "nano-banana" : config.getSettings().defaultBaseModel),
+          loras: meta.loras,
           width: dims.width,
-          height: dims.height
+          height: dims.height,
+          steps: meta.steps,
+          cfg: meta.cfg,
+          sampler: meta.sampler,
+          seed: meta.seed,
+          rating: meta.rating
         });
         return {
           content: [
@@ -2057,6 +2186,66 @@ async function executeToolCall(name: string, rawArgs?: Record<string, any>): Pro
           };
         }
         throw new Error(`未知画廊操作: ${act}`);
+      }
+
+      case "app_upload_local_image": {
+        const rawDataUrl = String(args.dataUrl || "").trim();
+        const m = rawDataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\r\n]+)$/i);
+        if (!m) {
+          throw new Error("仅支持上传 PNG、JPG 或 WebP 格式的本地图片");
+        }
+        const fmt = m[1].toLowerCase();
+        const buf = Buffer.from(m[2], "base64");
+        if (buf.length < 32) {
+          throw new Error("上传的图片内容为空或已损坏");
+        }
+        if (buf.length > 14 * 1024 * 1024) {
+          throw new Error("单张上传图片体积请控制在 14 MB 以内");
+        }
+        const ext = (fmt === "webp" ? ".webp" : fmt === "jpg" || fmt === "jpeg" ? ".jpg" : ".png") as
+          | ".png"
+          | ".webp"
+          | ".jpg";
+        const dims = inspectImageDimensions(buf);
+        const meta = ext === ".png" ? extractComfyPngMetadata(buf) : {};
+        const rawName = path.basename(String(args.fileName || "uploaded_image")).replace(/\.[^.]+$/, "").trim();
+        const explicitPrompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+        const finalPrompt =
+          explicitPrompt || meta.prompt || `masterpiece, best quality, score_7, safe, 1girl (${rawName || "local"})`;
+
+        const item = gallery.saveImage({
+          imageBuffer: buf,
+          ext,
+          parentId: typeof args.parentId === "string" && args.parentId.trim() ? args.parentId.trim() : null,
+          provider: "colab_anima",
+          mode: "import",
+          prompt: finalPrompt,
+          negativePrompt: meta.negativePrompt,
+          baseModel: meta.baseModel || config.getSettings().defaultBaseModel,
+          loras: meta.loras,
+          width: dims.width || 1024,
+          height: dims.height || 1024,
+          steps: meta.steps,
+          cfg: meta.cfg,
+          sampler: meta.sampler,
+          seed: meta.seed,
+          rating: meta.rating,
+          notes: `local_upload:${rawName || "image"}`
+        });
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: `✅ 已上传本地图片并归档至画廊 (${item.id}, ${item.width}×${item.height})`
+            }
+          ],
+          structuredContent: {
+            item,
+            recoveredMetadata: Boolean(meta.prompt || meta.loras?.length),
+            gallery: gallery.listAll().slice(0, 60)
+          }
+        };
       }
 
       case "app_save_settings": {

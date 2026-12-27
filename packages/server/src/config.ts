@@ -34,27 +34,84 @@ function parseCliArg(flag: string): string | undefined {
 }
 
 /**
- * 自动探测本机是否已挂载 Google Drive 桌面客户端（例如 G:\我的云端硬盘）
+ * 自动探测本机是否已挂载 Google Drive 桌面客户端（兼容 Windows 盘符与 macOS FileProvider / Volumes）
  */
-export function detectLocalGoogleDriveMount(): string {
-  const candidates = [
+export function detectLocalGoogleDriveMount(preferredRoots?: string[]): string {
+  const home = os.homedir();
+  const candidates: string[] = [
     "G:\\我的云端硬盘",
     "G:\\My Drive",
+    "G:\\我的雲端硬碟",
     "H:\\我的云端硬盘",
     "H:\\My Drive",
-    path.join(os.homedir(), "Google Drive", "My Drive"),
-    path.join(os.homedir(), "GoogleDrive", "My Drive")
+    "H:\\我的雲端硬碟",
+    path.join(home, "Google Drive", "My Drive"),
+    path.join(home, "Google Drive", "我的云端硬盘"),
+    path.join(home, "GoogleDrive", "My Drive"),
+    path.join(home, "GoogleDrive", "我的云端硬盘"),
+    "/Volumes/GoogleDrive/My Drive",
+    "/Volumes/GoogleDrive/我的云端硬盘",
+    "/Volumes/GoogleDrive/我的雲端硬碟"
   ];
+
+  // macOS FileProvider 标准挂载目录: ~/Library/CloudStorage/GoogleDrive-<account>/{我的云端硬盘,My Drive}
+  const macCloudStorage = path.join(home, "Library", "CloudStorage");
+  try {
+    if (fs.existsSync(macCloudStorage) && fs.statSync(macCloudStorage).isDirectory()) {
+      const entries = fs
+        .readdirSync(macCloudStorage, { withFileTypes: true })
+        .filter((e) => (e.isDirectory() || e.isSymbolicLink()) && /^GoogleDrive/i.test(e.name))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of entries) {
+        const accountRoot = path.join(macCloudStorage, ent.name);
+        for (const sub of ["我的云端硬盘", "My Drive", "我的雲端硬碟"]) {
+          candidates.unshift(path.join(accountRoot, sub));
+        }
+      }
+    }
+  } catch {
+    // 忽略无权限目录枚举异常
+  }
+
+  const validMounts: string[] = [];
+  const seen = new Set<string>();
   for (const cand of candidates) {
+    if (seen.has(cand)) continue;
+    seen.add(cand);
     try {
       if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) {
-        return cand;
+        validMounts.push(cand);
       }
     } catch {
       // 忽略无权限盘符
     }
   }
-  return "";
+
+  if (validMounts.length <= 1) {
+    return validMounts[0] || "";
+  }
+
+  // 多账号挂载时优先选择包含 Anima 工作目录的云盘挂载点
+  const rootHints = (
+    preferredRoots && preferredRoots.length > 0
+      ? preferredRoots
+      : ["Anima-Forge", "Anima_LoRA_蓝海晴"]
+  ).map((r) => r.replace(/^\/content\/drive\/MyDrive\//, "").replace(/^MyDrive[\\/]/i, ""));
+
+  for (const mount of validMounts) {
+    for (const hint of rootHints) {
+      const probe = path.join(mount, ...hint.split("/").filter(Boolean));
+      try {
+        if (fs.existsSync(probe)) {
+          return mount;
+        }
+      } catch {
+        // 忽略探测异常
+      }
+    }
+  }
+
+  return validMounts[0];
 }
 
 export class ConfigManager {
@@ -120,14 +177,19 @@ export class ConfigManager {
     try {
       if (fs.existsSync(this.settingsPath)) {
         const raw = JSON.parse(fs.readFileSync(this.settingsPath, "utf-8")) as Partial<AppSettings>;
+        const effectiveRoots =
+          Array.isArray(raw.driveRoots) && raw.driveRoots.length > 0
+            ? raw.driveRoots
+            : defaults.driveRoots;
+        const savedMount = typeof raw.localDriveMount === "string" ? raw.localDriveMount.trim() : "";
         return {
           ...defaults,
           ...raw,
-          localDriveMount: raw.localDriveMount ?? detectedMount,
-          driveRoots:
-            Array.isArray(raw.driveRoots) && raw.driveRoots.length > 0
-              ? raw.driveRoots
-              : defaults.driveRoots
+          localDriveMount:
+            savedMount && fs.existsSync(savedMount)
+              ? savedMount
+              : detectLocalGoogleDriveMount(effectiveRoots),
+          driveRoots: effectiveRoots
         };
       }
     } catch {
@@ -309,6 +371,7 @@ export class ConfigManager {
         return;
       }
       for (const ent of entries) {
+        if (ent.name.startsWith("._") || ent.name === ".DS_Store") continue;
         const full = path.join(dir, ent.name);
         if (ent.isDirectory()) {
           // 跳过 sd_scripts_format 目录，避免把未转换键名的原始 LoRA 与 comfyui_format 混用

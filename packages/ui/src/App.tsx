@@ -731,6 +731,88 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleUploadLocalImages = async (
+    rawFiles: FileList | File[],
+    opts?: { openInEdit?: boolean }
+  ): Promise<GalleryItem | null> => {
+    if (!mcpRef.current) return null;
+    const files = Array.from(rawFiles).filter(
+      (f) => f.type.startsWith("image/") || /\.(png|jpe?g|webp)$/i.test(f.name)
+    );
+    if (files.length === 0) {
+      setBannerError("请选择 PNG、JPG 或 WebP 格式的图片文件");
+      return null;
+    }
+
+    const readFileAsDataUrl = (file: File) =>
+      new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error(`读取本地文件失败: ${file.name}`));
+        reader.readAsDataURL(file);
+      });
+
+    setBannerError(null);
+    setBusy(true);
+    let lastItem: GalleryItem | null = null;
+    let lastDataUrl: string | null = null;
+    let anyRecovered = false;
+    let uploadedCount = 0;
+
+    try {
+      for (const file of files) {
+        const dataUrl = await readFileAsDataUrl(file);
+        const res = await mcpRef.current.callServerTool({
+          name: "app_upload_local_image",
+          arguments: { dataUrl, fileName: file.name }
+        });
+        const sc = (res.structuredContent || {}) as {
+          item?: GalleryItem;
+          recoveredMetadata?: boolean;
+          gallery?: GalleryItem[];
+          error?: string;
+        };
+        if (res.isError || !sc.item) {
+          throw new Error(sc.error || `上传 ${file.name} 失败`);
+        }
+        lastItem = sc.item;
+        lastDataUrl = dataUrl;
+        if (sc.recoveredMetadata) anyRecovered = true;
+        uploadedCount++;
+        setThumbMap((prev) => ({ ...prev, [sc.item!.id]: dataUrl }));
+        if (sc.gallery) {
+          setSnapshot((prev) => (prev ? { ...prev, gallery: sc.gallery! } : prev));
+        }
+      }
+
+      if (lastItem && lastDataUrl) {
+        if (opts?.openInEdit) {
+          setEditTransition(null);
+          setEditTargetItem(lastItem);
+          setEditTargetUrl(lastDataUrl);
+          setTab("edit");
+          setBannerInfo(
+            anyRecovered
+              ? `已载入本地图片 (${lastItem.width}×${lastItem.height})，并自动还原了 PNG 内嵌提示词与 LoRA 参数！`
+              : `已载入本地图片 (${lastItem.width}×${lastItem.height}) 至改图画板，可在下方挂载 LoRA 后开始精修。`
+          );
+        } else {
+          setBannerInfo(
+            uploadedCount > 1
+              ? `已批量上传 ${uploadedCount} 张本地图片至作品画廊`
+              : `已上传本地图片 (${lastItem.width}×${lastItem.height}) 至作品画廊`
+          );
+        }
+      }
+      return lastItem;
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const sendConversationMessage = async (text: string) => {
     if (!mcpRef.current || !canMessage) return;
     try {
@@ -1013,6 +1095,7 @@ export const App: React.FC = () => {
           {tab === "edit" && (
             <EditTab
               gallery={gallery}
+              availableLoras={assets.loras}
               thumbMap={thumbMap}
               selectedSource={editTargetItem}
               initialSourceUrl={editTargetUrl}
@@ -1027,6 +1110,7 @@ export const App: React.FC = () => {
                 setEditTargetItem(item);
                 setEditTargetUrl(thumbMap[item.id] || null);
               }}
+              onUploadLocalFiles={(files) => handleUploadLocalImages(files, { openInEdit: true })}
               onSyncDriveSamples={async () => {
                 const sc = await callTool("app_gallery_action", { action: "sync_drive_samples" });
                 if (sc?.gallery) {
@@ -1049,6 +1133,7 @@ export const App: React.FC = () => {
               gallery={gallery}
               thumbMap={thumbMap}
               busy={busy}
+              onUploadLocalFiles={(files) => handleUploadLocalImages(files, { openInEdit: false })}
               onFetchDetail={async (id) => {
                 if (!mcpRef.current) return null;
                 const isDirect = Boolean(mcpRef.current.getDirectGalleryImageUrl);

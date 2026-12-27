@@ -372,10 +372,21 @@ const rpc = (method, params = {}) =>
     assert.equal(outsideDiffPixels, 0, "蒙版外及裁片外所有像素 RGBA 差异必须严格为 0");
     assert.ok(insideModifiedPixels > 500, "蒙版核心区应成功贴回重绘像素");
 
-    console.log("✅ [1/6] MCP App 单文件 UI 资源校验通过:", `${Math.round(r2.text.length / 1024)} KB`);
-    console.log("✅ [2/6] 工具入口与可见性元数据校验通过, 注册工具总数:", tools.length);
+    // 7. 校验本地图片 DataURL 上传入库 (app_upload_local_image)
+    const tinyPngDataUrl =
+      "data:image/png;base64," + engineMod.encodeRgbaToPng(64, 64, new Uint8Array(64 * 64 * 4).fill(200)).toString("base64");
+    const rUpload = await rpc("tools/call", {
+      name: "app_upload_local_image",
+      arguments: { dataUrl: tinyPngDataUrl, fileName: "local_test_paige.png" }
+    });
+    assert.ok(!rUpload?.isError, `app_upload_local_image 调用失败: ${JSON.stringify(rUpload)}`);
+    assert.equal(rUpload?.structuredContent?.item?.width, 64, "上传图片宽度解析不匹配");
+    assert.equal(rUpload?.structuredContent?.item?.mode, "import", "上传图片模式应为 import");
+
+    console.log("✅ [1/7] MCP App 单文件 UI 资源校验通过:", `${Math.round(r2.text.length / 1024)} KB`);
+    console.log("✅ [2/7] 工具入口与可见性元数据校验通过, 注册工具总数:", tools.length);
     console.log(
-      "✅ [3/6] 云盘离线资产直扫校验通过:",
+      "✅ [3/7] 云盘离线资产直扫校验通过:",
       "\n   • 可零下载复用底模:",
       sc.assets.baseModels.map((m) => `${m.name} (${m.sizeMb}MB)`).join(", ") || "(无)",
       "\n   • 可零下载复用 LoRA:",
@@ -383,9 +394,10 @@ const rpc = (method, params = {}) =>
       "\n   • 画廊已就绪作品数:",
       sc.gallery.length
     );
-    console.log("✅ [4/6] anima_set_workbench 并发锁、参数联动、增量合并、重置覆盖与 app_get_draft 轮询全部通过!");
-    console.log("✅ [5/6] 独立浏览器 WebUI 服务、REST /api/workbench 跨端同步与防 CSRF 安全校验全部通过:", baseUrl);
-    console.log("✅ [6/6] Detailer 修眼/修手局部放大引擎、去头部化提示词蒸馏与蒙版外逐像素零误差 (RGBA diff=0) 校验通过!");
+    console.log("✅ [4/7] anima_set_workbench 并发锁、参数联动、增量合并、重置覆盖与 app_get_draft 轮询全部通过!");
+    console.log("✅ [5/7] 独立浏览器 WebUI 服务、REST /api/workbench 跨端同步与防 CSRF 安全校验全部通过:", baseUrl);
+    console.log("✅ [6/7] Detailer 修眼/修手局部放大引擎、去头部化提示词蒸馏与蒙版外逐像素零误差 (RGBA diff=0) 校验通过!");
+    console.log("✅ [7/7] WebUI 本地图片上传入库 (app_upload_local_image) 校验通过!");
     cleanupAndExit(0);
   } catch (err) {
     console.error("❌ 自检未通过:", err);

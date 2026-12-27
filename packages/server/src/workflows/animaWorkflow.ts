@@ -75,7 +75,8 @@ export function buildAnimaTxt2ImgWorkflow(params: AnimaTxt2ImgParams): Record<st
   const isTurbo = params.baseModel.toLowerCase().includes("turbo");
   const steps = params.steps || (isTurbo ? 10 : 32);
   const cfg = params.cfg || (isTurbo ? 1.0 : 4.5);
-  const sampler = params.sampler || (isTurbo ? "euler" : "er_sde");
+  const rawSampler = params.sampler || (isTurbo ? "euler" : "er_sde");
+  const sampler = rawSampler === "euler_a" ? "euler_ancestral" : rawSampler;
   const scheduler = params.scheduler || "simple";
 
   const graph: Record<string, unknown> = {

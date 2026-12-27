@@ -308,7 +308,9 @@ export class GalleryStore {
         if (!fs.existsSync(dir)) continue;
         let files: string[] = [];
         try {
-          files = fs.readdirSync(dir).filter((f) => /\.(png|webp|jpg|jpeg)$/i.test(f));
+          files = fs
+            .readdirSync(dir)
+            .filter((f) => !f.startsWith("._") && /\.(png|webp|jpg|jpeg)$/i.test(f));
         } catch {
           continue;
         }

@@ -81,10 +81,22 @@ export class ColabAnimaProvider implements ImageProvider {
     return data.name || fileName;
   }
 
+  private touchRemoteWatchdog(): void {
+    this.colab
+      .requestRemote(8189, "/touch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        timeoutMs: 5000
+      })
+      .catch(() => {});
+  }
+
   private async submitAndAwaitImage(
     workflow: Record<string, unknown>,
     opts?: { purgeRemote?: boolean; onStage?: (report: JobStageReport) => void }
   ): Promise<Buffer> {
+    this.touchRemoteWatchdog();
     const submitRes = await this.colab.requestRemote(8188, "/prompt", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -146,6 +158,7 @@ export class ColabAnimaProvider implements ImageProvider {
           throw new Error(`拉取 ComfyUI 生成图片失败 (HTTP ${viewRes.status})`);
         }
         const imgBuf = Buffer.from(await viewRes.arrayBuffer());
+        this.touchRemoteWatchdog();
 
         // 无痕直下模式：二进制流回传本机内存后，立即抹除 ComfyUI 内存历史记录与实例临时文件，绝不落云盘且零残留
         if (opts?.purgeRemote) {
@@ -308,7 +321,11 @@ export class ColabAnimaProvider implements ImageProvider {
       : null;
 
     const settings = this.config.getSettings();
-    const baseModel = req.baseModel || source.baseModel || settings.defaultBaseModel;
+    const validSourceBm =
+      source.baseModel && source.baseModel.toLowerCase().endsWith(".safetensors")
+        ? source.baseModel
+        : undefined;
+    const baseModel = req.baseModel || validSourceBm || settings.defaultBaseModel;
     await this.ensureInferenceReady(baseModel, req.onStage);
 
     const canvasImg =
@@ -439,7 +456,11 @@ export class ColabAnimaProvider implements ImageProvider {
     }
 
     const settings = this.config.getSettings();
-    const baseModel = req.baseModel || source.baseModel || settings.defaultBaseModel;
+    const validSourceBm =
+      source.baseModel && source.baseModel.toLowerCase().endsWith(".safetensors")
+        ? source.baseModel
+        : undefined;
+    const baseModel = req.baseModel || validSourceBm || settings.defaultBaseModel;
     await this.ensureInferenceReady(baseModel, req.onStage);
 
     const srcBuf = fs.readFileSync(source.filePath);

@@ -341,6 +341,29 @@ def ensure_comfyui_installed(variants: List[str]) -> str:
     return py_bin
 
 
+def _is_comfy_http_alive() -> bool:
+    """探测本地 127.0.0.1:8188 无头 ComfyUI 是否在线（兼容守护进程热重启后无缝接管已有 ComfyUI）。"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{COMFY_PORT}/system_stats", timeout=1.5) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _is_comfy_queue_busy() -> bool:
+    """查询 ComfyUI /queue 是否存在正在执行或排队的生图任务，作为看门狗防误杀双保险。"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{COMFY_PORT}/queue", timeout=1.5) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            running = data.get("queue_running") or []
+            pending = data.get("queue_pending") or []
+            return bool(running or pending)
+    except Exception:
+        return False
+
+
 def switch_to_inference_worker(variants: List[str]) -> None:
     """后台线程：停止炼丹（如有）-> 装载模型与新出锅 LoRA -> 启动无头 ComfyUI (:8188)。"""
     try:
@@ -354,11 +377,12 @@ def switch_to_inference_worker(variants: List[str]) -> None:
         STATE.train_proc = None
         STATE.train_job["active"] = False
 
-        if STATE.comfy_proc is not None and STATE.comfy_proc.poll() is None:
+        if (STATE.comfy_proc is not None and STATE.comfy_proc.poll() is None) or _is_comfy_http_alive():
             sync_loras_to_comfy()
             with STATE.lock:
                 STATE.mode = "ready_inference"
                 STATE.status_message = f"无头 ComfyUI 已在线 (127.0.0.1:{COMFY_PORT})"
+            STATE.touch()
             return
 
         py_bin = ensure_comfyui_installed(variants)
@@ -366,6 +390,8 @@ def switch_to_inference_worker(variants: List[str]) -> None:
         env = os.environ.copy()
         env["PYTHONNOUSERSITE"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
+        comfy_log_path = os.path.join(WORK_ROOT, "comfyui.log")
+        comfy_log_f = open(comfy_log_path, "a", encoding="utf-8")
         proc = subprocess.Popen(
             [
                 py_bin,
@@ -378,21 +404,27 @@ def switch_to_inference_worker(variants: List[str]) -> None:
             ],
             cwd=COMFY_DIR,
             env=env,
-            stdout=subprocess.PIPE,
+            stdout=comfy_log_f,
             stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
             start_new_session=True,
         )
         STATE.comfy_proc = proc
 
-        def _pump_comfy_logs(p: subprocess.Popen) -> None:
-            assert p.stdout is not None
-            for ln in p.stdout:
-                if ln.strip():
-                    STATE.log("[ComfyUI] " + ln)
+        def _pump_comfy_logs(p: subprocess.Popen, log_path: str) -> None:
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="ignore") as rf:
+                    rf.seek(0, os.SEEK_END)
+                    while p.poll() is None:
+                        ln = rf.readline()
+                        if ln:
+                            if ln.strip():
+                                STATE.log("[ComfyUI] " + ln)
+                        else:
+                            time.sleep(0.4)
+            except Exception:
+                pass
 
-        threading.Thread(target=_pump_comfy_logs, args=(proc,), daemon=True).start()
+        threading.Thread(target=_pump_comfy_logs, args=(proc, comfy_log_path), daemon=True).start()
 
         # 等待 127.0.0.1:8188/system_stats 就绪
         deadline = time.time() + 150
@@ -474,6 +506,9 @@ def switch_to_training_worker(cfg: Dict[str, Any]) -> None:
 
         terminate_process_tree(STATE.comfy_proc, "ComfyUI")
         STATE.comfy_proc = None
+        if _is_comfy_http_alive():
+            subprocess.run(["pkill", "-f", f"main.py.*--port {COMFY_PORT}"], check=False)
+            time.sleep(1.5)
         terminate_process_tree(STATE.train_proc, "旧训练任务")
 
         py_bin, model_paths = ensure_trainer_installed()
@@ -781,6 +816,7 @@ def _handle_comfy_ws_message(raw_text: str) -> None:
         cur = STATE.infer_job
         pid = str(data.get("prompt_id") or cur.get("prompt_id") or "")
         if mtype == "execution_start":
+            STATE.last_activity_ts = now
             STATE.infer_job = {
                 "active": True,
                 "prompt_id": pid,
@@ -790,6 +826,7 @@ def _handle_comfy_ws_message(raw_text: str) -> None:
                 "updated_at": now,
             }
         elif mtype == "executing":
+            STATE.last_activity_ts = now
             node = data.get("node")
             if node is None:
                 STATE.infer_job = {
@@ -810,6 +847,7 @@ def _handle_comfy_ws_message(raw_text: str) -> None:
                     "updated_at": now,
                 }
         elif mtype == "progress":
+            STATE.last_activity_ts = now
             node = data.get("node")
             STATE.infer_job = {
                 "active": True,
@@ -819,7 +857,10 @@ def _handle_comfy_ws_message(raw_text: str) -> None:
                 "max_steps": int(data.get("max") or 0),
                 "updated_at": now,
             }
+        elif mtype in ("execution_cached", "executed"):
+            STATE.last_activity_ts = now
         elif mtype in ("execution_error", "execution_interrupted"):
+            STATE.last_activity_ts = now
             STATE.infer_job = {
                 "active": False,
                 "prompt_id": pid,
@@ -850,11 +891,8 @@ def _build_masked_ws_frame(opcode: int, payload: bytes = b"") -> bytes:
 def comfy_ws_progress_loop() -> None:
     """后台纯标准库 WebSocket 监听线程：订阅 127.0.0.1:8188/ws?clientId=anima-forge-mcp 节点进度。"""
     while True:
-        if (
-            STATE.mode != "ready_inference"
-            or STATE.comfy_proc is None
-            or STATE.comfy_proc.poll() is not None
-        ):
+        comfy_alive = (STATE.comfy_proc is not None and STATE.comfy_proc.poll() is None) or _is_comfy_http_alive()
+        if STATE.mode != "ready_inference" or not comfy_alive:
             time.sleep(1.5)
             continue
 
@@ -967,11 +1005,17 @@ def watchdog_loop() -> None:
     """后台看门狗：空闲超时自动释放 Colab 运行时，防止忘记关机白烧 CU。"""
     while True:
         time.sleep(30)
+        queue_busy = STATE.mode == "ready_inference" and _is_comfy_queue_busy()
         with STATE.lock:
             if not STATE.watchdog_enabled or STATE.idle_timeout_minutes <= 0:
                 continue
-            # 训练进行中绝不按空闲误杀
-            if STATE.train_job.get("active") or STATE.mode in ("provisioning", "switching", "switching_back"):
+            # 生图推理、队列排队、炼丹或环境准备/切换进行中绝不按空闲计时或误杀
+            if (
+                queue_busy
+                or STATE.infer_job.get("active")
+                or STATE.train_job.get("active")
+                or STATE.mode in ("provisioning", "switching", "switching_back")
+            ):
                 STATE.last_activity_ts = time.time()
                 continue
             idle_sec = time.time() - STATE.last_activity_ts
@@ -1002,6 +1046,12 @@ class DaemonHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path.startswith("/status"):
             with STATE.lock:
+                if (
+                    STATE.infer_job.get("active")
+                    or STATE.train_job.get("active")
+                    or STATE.mode in ("provisioning", "switching", "switching_back")
+                ):
+                    STATE.last_activity_ts = time.time()
                 idle_rem = max(0, int(STATE.idle_timeout_minutes * 60 - (time.time() - STATE.last_activity_ts)))
                 payload = {
                     "ok": True,
@@ -1040,6 +1090,10 @@ class DaemonHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         STATE.touch()
         body = self._read_json()
+
+        if self.path == "/touch":
+            self._send_json(200, {"ok": True, "remaining_seconds": STATE.idle_timeout_minutes * 60})
+            return
 
         if self.path == "/config":
             with STATE.lock:
@@ -1106,6 +1160,11 @@ class DaemonHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     os.makedirs(WORK_ROOT, exist_ok=True)
+    if _is_comfy_http_alive():
+        with STATE.lock:
+            STATE.mode = "ready_inference"
+            STATE.status_message = f"Anima 生图引擎已就绪 (127.0.0.1:{COMFY_PORT})"
+        STATE.touch()
     threading.Thread(target=watchdog_loop, daemon=True).start()
     threading.Thread(target=comfy_ws_progress_loop, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", DAEMON_PORT), DaemonHandler)

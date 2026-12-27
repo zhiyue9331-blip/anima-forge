@@ -543,9 +543,19 @@ def cmd_mount_drive(args: argparse.Namespace) -> None:
                     raise RuntimeError("Drive 授权预检失败，请重新挂载")
                 emit_json({"event": "drive_auth_url", "ok": True, "auth_url": uri})
                 threading.Thread(target=wait_for_confirmation, daemon=True).start()
-                # 网页确认后直接正式提交，避免预检持续返回授权页。
-                confirmed.wait(45)
-            result = _post_propagation(prop_url, dict(base_params, dryrun="false"), tok)
+                # 自动短间隔轮询授权生效（兼容用户点击网页「允许」后免回面板二次确认，不再硬等 45s，也给足 120s 选号时间）
+                auth_deadline = time.time() + 120.0
+                result: Dict[str, Any] = {}
+                while time.time() < auth_deadline:
+                    confirmed.wait(2.5)
+                    confirmed.clear()
+                    r_tok = authed_http.request("GET", prop_url, params=base_params, timeout=15)
+                    fresh_tok = _parse_prop(r_tok).get("token") or tok
+                    result = _post_propagation(prop_url, dict(base_params, dryrun="false"), fresh_tok)
+                    if not result.get("unauthorized_redirect_uri") and result.get("success") is not False and not result.get("error"):
+                        break
+            else:
+                result = _post_propagation(prop_url, dict(base_params, dryrun="false"), tok)
             if result.get("unauthorized_redirect_uri") or result.get("success") is False or result.get("error"):
                 raise RuntimeError("Google 未确认 Drive 授权，请使用同一账号重新挂载")
             emit_json({"event": "drive_mounting"})
