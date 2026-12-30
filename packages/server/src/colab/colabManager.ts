@@ -257,6 +257,44 @@ export class ColabManager {
     });
   }
 
+  private sessionCheck?: Promise<boolean | undefined>;
+  private renewal?: NodeJS.Timeout;
+  private lastCheck = 0;
+  private retryDelay = 15_000;
+
+  private scheduleRenewal(delay = 300_000) {
+    clearTimeout(this.renewal);
+    this.renewal = setTimeout(() => void this.restoreSession(), delay);
+    this.renewal.unref();
+  }
+
+  private restoreSession(): Promise<boolean | undefined> {
+    if (this.sessionCheck) return this.sessionCheck;
+    const version = this.statusVersion;
+    this.sessionCheck = this.runBridgeCmd(["session"], 30_000).then(result => {
+      if (version !== this.statusVersion) return this.account.loggedIn;
+      this.lastCheck = Date.now();
+      if (!result.ok || typeof result.logged_in !== "boolean") {
+        this.accountNotice = "暂时无法验证 Google 授权，将自动重试";
+        this.scheduleRenewal(this.retryDelay);
+        this.retryDelay = Math.min(300_000, this.retryDelay * 2);
+        return undefined;
+      }
+      this.retryDelay = 15_000;
+      if (this.accountNotice.includes("验证 Google")) this.accountNotice = "";
+      if (result.logged_in) {
+        this.account.loggedIn = true;
+        this.scheduleRenewal();
+      } else {
+        this.account = { loggedIn: false, assignments: [] };
+        this.accountNotice = "";
+        clearTimeout(this.renewal);
+      }
+      return result.logged_in;
+    }).finally(() => { this.sessionCheck = undefined; });
+    return this.sessionCheck;
+  }
+
   public async login(): Promise<Record<string, unknown>> {
     // 若已有正在监听 localhost 回调的登录进程，直接重新唤起浏览器并返回该 URL
     if (this.loginProc && this.loginProc.exitCode === null && this.pendingAuthUrl) {
@@ -269,6 +307,12 @@ export class ColabManager {
       };
     }
 
+    const restored = await this.restoreSession();
+    if (restored) return { ok: true, status: "restored", message: "已复用本机 Google 授权" };
+    if (restored === undefined) return { ok: false, message: this.accountNotice };
+    if (this.loginProc && this.loginProc.exitCode === null) {
+      return { ok: true, status: "waiting_callback", message: "正在启动 Google 授权" };
+    }
     const child = spawn("uv", ["run", "--with", "google-colab-cli", "python", this.bridgeScript, "login"], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true
@@ -304,6 +348,8 @@ export class ColabManager {
           } else if (pkt.event === "completed") {
             if (pkt.ok && pkt.logged_in) {
               this.statusVersion++;
+              this.lastCheck = Date.now();
+              this.scheduleRenewal();
               this.accountNotice = "";
               this.account = { loggedIn: true, assignments: [] };
             }
@@ -770,12 +816,22 @@ export class ColabManager {
     };
   }
 
-  private async probeAccount() {
+  private probing?: Promise<Record<string, unknown>>;
+  private probeAccount() {
+    return this.probing ??= this.queryAccount().finally(() => { this.probing = undefined; });
+  }
+
+  private async queryAccount(): Promise<Record<string, unknown>> {
+    if (!this.account.loggedIn || Date.now() - this.lastCheck > 240_000) {
+      const restored = await this.restoreSession();
+      if (!restored) return { ok: restored === false, logged_in: restored, assignments: [] };
+    }
     const version = ++this.statusVersion;
-    const cliSt = await this.runBridgeCmd(["status"], 20_000);
+    const cliSt = await this.runBridgeCmd(["status"], 40_000);
     if (version !== this.statusVersion) return cliSt;
     if (typeof cliSt.logged_in !== "boolean" || cliSt.reason) {
-      this.accountNotice = "暂时无法验证 Google 授权，请稍后刷新状态";
+      this.accountNotice = "暂时无法查询 Colab 状态，请稍后刷新";
+      this.scheduleRenewal(15_000);
       return cliSt;
     }
     this.accountNotice = "";
@@ -811,6 +867,7 @@ export class ColabManager {
 
   public async getStatus(probeCli = true): Promise<ColabRuntimeStatus> {
     if (probeCli) await this.probeAccount();
+    else if (!this.lastCheck || Date.now() - this.lastCheck >= 300_000) await this.restoreSession();
     const { loggedIn, assignments, ccu } = this.account;
     if (probeCli && loggedIn && !this.accountNotice) {
       const activeGpu = assignments.find((a) => a.accelerator.toUpperCase() !== "NONE" && a.endpoint);

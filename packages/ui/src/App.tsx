@@ -280,6 +280,8 @@ export const App: React.FC = () => {
         setCanOpenLinks(transport.canOpenLinks);
 
         try {
+          const local = await transport.callServerTool({ name: "app_get_state", arguments: { probeCli: false } });
+          if (!local.isError) applySnapshot(local.structuredContent, false);
           const res = await transport.callServerTool({ name: "app_get_state", arguments: { probeCli: true } });
           if (!res.isError) {
             applySnapshot(res.structuredContent, urlforcedTab ? false : false);
@@ -406,8 +408,14 @@ export const App: React.FC = () => {
       }
     };
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [connectedHost, applySnapshot]);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void onFocus();
+    }, snapshot?.colab.statusMessage?.includes("自动重试") ? 20_000 : 300_000);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [connectedHost, applySnapshot, snapshot?.colab.statusMessage]);
 
   // 可见态零开销草稿同步：当模型在对话侧调用 anima_set_workbench 时，无需点击聚焦面板即可 1 秒内自动填入提示词与参数
   useEffect(() => {

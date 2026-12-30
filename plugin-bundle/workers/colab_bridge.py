@@ -9,6 +9,7 @@ Anima Forge — 本地 Google Colab 控制面与 HTTP-over-WS / RuntimeProxy 零
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import base64
 from importlib import resources
 import json
@@ -101,8 +102,11 @@ def _load_non_interactive_credentials() -> Optional[Credentials]:
     if not creds:
         return None
 
-    if not creds.valid:
-        if creds.expired and creds.refresh_token:
+    # Refresh before the next 5-minute heartbeat, including after system sleep.
+    expiry = creds.expiry
+    renew = expiry is not None and expiry.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc) + timedelta(minutes=10)
+    if renew or not creds.valid:
+        if (renew or creds.expired) and creds.refresh_token:
             try:
                 creds.refresh(Request())
                 _save_token_to_keyring(creds.to_json())
@@ -110,7 +114,7 @@ def _load_non_interactive_credentials() -> Optional[Credentials]:
                 if isinstance(exc, RefreshError) and "invalid_grant" in str(exc):
                     return None
                 raise RuntimeError("Google 凭证刷新或保存失败，请稍后重试") from None
-        else:
+        elif not creds.valid:
             return None
 
     return creds
@@ -145,6 +149,16 @@ def _extract_proxy_info(obj: Any) -> tuple[str, str, Optional[str]]:
         getattr(obj, "runtime_proxy_token", "") or getattr(obj, "token", "") or "",
         None,
     )
+
+
+def cmd_session(_args: argparse.Namespace) -> None:
+    """Check only the keyring and OAuth refresh, independent of Colab API availability."""
+    try:
+        creds = _load_non_interactive_credentials()
+    except Exception:
+        emit_json({"ok": False, "reason": "credential_check_failed"})
+        return
+    emit_json({"ok": True, "logged_in": bool(creds and creds.valid)})
 
 
 def cmd_status(_args: argparse.Namespace) -> None:
@@ -1001,6 +1015,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Anima Forge Colab Bridge")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    sub.add_parser("session")
     sub.add_parser("status")
     sub.add_parser("login")
 
@@ -1037,6 +1052,7 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     dispatch = {
+        "session": cmd_session,
         "status": cmd_status,
         "login": cmd_login,
         "assign": cmd_assign,
